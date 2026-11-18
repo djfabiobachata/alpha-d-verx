@@ -89,12 +89,12 @@ per la compensazione automatica (PDC).
 
 ## Compilare dal codice
 
-Requisiti: CMake ≥ 3.22 e un compilatore C++17 (Visual Studio 2022 su Windows, Xcode su macOS).
+Requisiti: CMake ≥ 3.22 e un compilatore C++17 (Visual Studio 2022 o più recente su Windows, Xcode su macOS).
 JUCE 8 viene scaricato automaticamente.
 
 ```bash
 # Windows
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake -S . -B build -A x64          # usa la versione di Visual Studio installata
 cmake --build build --config Release
 
 # macOS (Universal)
