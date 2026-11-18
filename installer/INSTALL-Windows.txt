@@ -1,0 +1,26 @@
+ALPHA D-VERX - Installazione su Windows
+=======================================
+
+Automatica
+  Doppio clic su install-windows.bat (chiede i permessi di amministratore).
+
+Manuale
+  Copia la cartella "Alpha D-VERX.vst3" in:
+      C:\Program Files\Common Files\VST3\
+
+FL Studio
+  Options > Manage plugins > "Find more plugins" (o "Find installed plugins").
+  Poi lo trovi in Effects come "Alpha D-VERX". Usalo come effetto di insert
+  sul canale della voce nel Mixer.
+
+DaVinci Resolve (Fairlight)
+  Riavvia Resolve. In Preferenze > Audio Plugins verifica che la cartella VST3
+  sia attiva, poi trovi "Alpha D-VERX" nella libreria effetti audio (Fairlight FX
+  / Audio FX) e nel mixer di Fairlight come effetto di traccia.
+
+Standalone
+  "Alpha D-VERX.exe" funziona anche senza DAW (ingresso microfono -> uscita).
+
+Latenza
+  Il plug-in dichiara la sua latenza (2048 campioni a 44.1/48 kHz, circa 43 ms):
+  FL Studio, Resolve e tutte le DAW moderne la compensano automaticamente.

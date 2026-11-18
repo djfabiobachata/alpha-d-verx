@@ -1,0 +1,610 @@
+/*
+  ==============================================================================
+    ALPHA D-VERX — Spectral de-reverberation engine (implementation)
+  ==============================================================================
+*/
+
+#include "DereverbEngine.h"
+#include <algorithm>
+#include <cmath>
+
+namespace alpha
+{
+
+namespace
+{
+    constexpr float kEps        = 1.0e-20f;
+    constexpr float kOverSub    = 1.6f;     // compensates the model's tendency to under-estimate late reverb
+    constexpr float kMinPriori  = 0.0032f;  // ~ -25 dB minimum a-priori SRR
+    constexpr float kGainFloor  = 0.01f;    // -40 dB absolute floor
+
+    inline float lerp (float a, float b, float t) noexcept { return a + (b - a) * t; }
+    inline float toDb (float p) noexcept                    { return 10.0f * std::log10 (p + kEps); }
+}
+
+DereverbEngine::DereverbEngine()
+{
+    for (int i = 0; i < kNumDisplayBins; ++i)
+    {
+        displayIn[(size_t) i].store (-120.0f);
+        displayOut[(size_t) i].store (-120.0f);
+        displayReverb[(size_t) i].store (-120.0f);
+    }
+}
+
+void DereverbEngine::prepare (double sr, int maxChannels)
+{
+    sampleRate = sr > 0.0 ? sr : 48000.0;
+    maxCh      = juce::jlimit (1, 2, maxChannels);
+
+    // keep the analysis frame at ~43 ms regardless of sample rate
+    if      (sampleRate <= 50000.0)  fftOrder = 11;
+    else if (sampleRate <= 100000.0) fftOrder = 12;
+    else                             fftOrder = 13;
+
+    fftSize = 1 << fftOrder;
+    hop     = fftSize / 4;
+    numBins = fftSize / 2 + 1;
+
+    allocate();
+    reset();
+}
+
+void DereverbEngine::allocate()
+{
+    fft = std::make_unique<juce::dsp::FFT> (fftOrder);
+
+    // periodic sqrt-Hann: analysis * synthesis = Hann, which sums to 2 at 75 % overlap
+    window.assign ((size_t) fftSize, 0.0f);
+    for (int i = 0; i < fftSize; ++i)
+        window[(size_t) i] = std::sqrt (0.5f - 0.5f * std::cos (juce::MathConstants<float>::twoPi * (float) i / (float) fftSize));
+
+    inFifo.assign  ((size_t) maxCh, std::vector<float> ((size_t) fftSize, 0.0f));
+    outFifo.assign ((size_t) maxCh, std::vector<float> ((size_t) fftSize, 0.0f));
+    spec.assign    ((size_t) maxCh, std::vector<float> ((size_t) fftSize * 2, 0.0f));
+    chanPow.assign ((size_t) maxCh, std::vector<float> ((size_t) numBins, 0.0f));
+    linkedPow.assign ((size_t) numBins, 0.0f);
+    outPowAcc.assign ((size_t) numBins, 0.0f);
+
+    const float hopSec = (float) hop / (float) sampleRate;
+    histDepth = juce::jmax (4, (int) std::ceil (0.12f / hopSec) + 2);
+    const int decayWin = juce::jmax (5, (int) std::round (0.15f / hopSec));
+
+    for (auto& st : states)
+    {
+        st.smoothPow.assign ((size_t) numBins, 0.0f);
+        st.hist.assign ((size_t) histDepth, std::vector<float> ((size_t) numBins, 0.0f));
+        st.prevWiener.assign ((size_t) numBins, 1.0f);
+        st.prevPow.assign ((size_t) numBins, 0.0f);
+        st.smoothedGain.assign ((size_t) numBins, 1.0f);
+        st.gainCore.assign ((size_t) numBins, 1.0f);
+        st.gainOut.assign ((size_t) numBins, 1.0f);
+        st.lambda.assign ((size_t) numBins, 0.0f);
+
+        for (int b = 0; b < kNumDecayBands; ++b)
+        {
+            st.bandHistDb[(size_t) b].assign ((size_t) decayWin, -120.0f);
+            st.t60Estimates[(size_t) b].assign (48, 0.0f);
+        }
+    }
+
+    binBand.assign ((size_t) numBins, 0);
+    binStrength.assign ((size_t) numBins, 1.0f);
+    binPresence.assign ((size_t) numBins, 0.0f);
+    binDecayBand.assign ((size_t) numBins, 0);
+    binDecayFrac.assign ((size_t) numBins, 0.0f);
+
+    // decay-tracker bands: octaves centred 125 Hz .. 16 kHz
+    const float nyq = (float) sampleRate * 0.5f;
+    for (int b = 0; b < kNumDecayBands; ++b)
+        decayBandCentres[(size_t) b] = 125.0f * std::pow (2.0f, (float) b);
+
+    for (int b = 0; b <= kNumDecayBands; ++b)
+    {
+        const float edgeHz = juce::jmin (nyq, 125.0f * std::pow (2.0f, (float) b - 0.5f));
+        decayBandEdges[(size_t) b] = juce::jlimit (1, numBins - 1, (int) std::round (edgeHz * (float) fftSize / (float) sampleRate));
+    }
+    decayBandEdges[(size_t) kNumDecayBands] = numBins - 1;
+
+    for (int k = 0; k < numBins; ++k)
+    {
+        const float f   = juce::jmax (1.0f, binFrequency (k));
+        const float pos = juce::jlimit (0.0f, (float) (kNumDecayBands - 1), std::log2 (f / 125.0f));
+        const int lo    = juce::jmin ((int) pos, kNumDecayBands - 2);
+        binDecayBand[(size_t) k] = lo;
+        binDecayFrac[(size_t) k] = pos - (float) lo;
+    }
+
+    // display mapping: log-spaced 20 Hz .. 20 kHz
+    for (int i = 0; i < kNumDisplayBins; ++i)
+    {
+        const float t  = (float) i / (float) (kNumDisplayBins - 1);
+        const float f0 = 20.0f * std::pow (1000.0f, t - 0.5f / (float) kNumDisplayBins);
+        const float f1 = 20.0f * std::pow (1000.0f, t + 0.5f / (float) kNumDisplayBins);
+        displayFreqs[(size_t) i] = 20.0f * std::pow (1000.0f, t);
+        int lo = (int) std::floor (f0 * (float) fftSize / (float) sampleRate);
+        int hi = (int) std::ceil  (f1 * (float) fftSize / (float) sampleRate);
+        lo = juce::jlimit (1, numBins - 1, lo);
+        hi = juce::jlimit (lo, numBins - 1, hi);
+        displayBinLo[(size_t) i] = lo;
+        displayBinHi[(size_t) i] = hi;
+    }
+}
+
+void DereverbEngine::reset()
+{
+    for (auto& v : inFifo)  std::fill (v.begin(), v.end(), 0.0f);
+    for (auto& v : outFifo) std::fill (v.begin(), v.end(), 0.0f);
+    fifoPos = 0;
+    hopCounter = 0;
+
+    for (auto& st : states)
+    {
+        std::fill (st.smoothPow.begin(), st.smoothPow.end(), 0.0f);
+        for (auto& h : st.hist) std::fill (h.begin(), h.end(), 0.0f);
+        st.histPos = 0;
+        std::fill (st.prevWiener.begin(), st.prevWiener.end(), 1.0f);
+        std::fill (st.prevPow.begin(), st.prevPow.end(), 0.0f);
+        std::fill (st.smoothedGain.begin(), st.smoothedGain.end(), 1.0f);
+        std::fill (st.gainCore.begin(), st.gainCore.end(), 1.0f);
+        std::fill (st.gainOut.begin(), st.gainOut.end(), 1.0f);
+        std::fill (st.lambda.begin(), st.lambda.end(), 0.0f);
+
+        for (int b = 0; b < kNumDecayBands; ++b)
+        {
+            std::fill (st.bandHistDb[(size_t) b].begin(), st.bandHistDb[(size_t) b].end(), -120.0f);
+            st.bandHistPos[(size_t) b] = 0;
+            st.t60EstPos[(size_t) b] = 0;
+            st.t60EstCount[(size_t) b] = 0;
+            st.cooldown[(size_t) b] = 0;
+            st.bandFloorDb[(size_t) b] = -100.0f;
+            st.bandT60[(size_t) b] = 0.7f;
+        }
+    }
+
+    reductionSmooth = 0.0f;
+    meterReductionDb.store (0.0f);
+}
+
+//==============================================================================
+void DereverbEngine::process (float* const* channels, int numChannels, int numSamples) noexcept
+{
+    numChannels = juce::jmin (numChannels, maxCh);
+    if (numChannels <= 0 || numSamples <= 0 || fft == nullptr)
+        return;
+
+    int done = 0;
+    while (done < numSamples)
+    {
+        const int n = juce::jmin (numSamples - done, hop - hopCounter);
+
+        for (int ch = 0; ch < numChannels; ++ch)
+        {
+            float* io  = channels[ch] + done;
+            float* in  = inFifo[(size_t) ch].data();
+            float* out = outFifo[(size_t) ch].data();
+            int p = fifoPos;
+
+            for (int i = 0; i < n; ++i)
+            {
+                float x = io[i];
+                if (! std::isfinite (x)) x = 0.0f;
+                in[p]  = x;
+                io[i]  = out[p];
+                out[p] = 0.0f;
+                if (++p == fftSize) p = 0;
+            }
+        }
+
+        fifoPos     = (fifoPos + n) % fftSize;
+        hopCounter += n;
+        done       += n;
+
+        if (hopCounter >= hop)
+        {
+            hopCounter = 0;
+            processFrame (numChannels);
+        }
+    }
+}
+
+//==============================================================================
+void DereverbEngine::updateBinMaps() noexcept
+{
+    // per-bin strength, interpolated smoothly across crossovers (+-1/6 octave)
+    std::array<float, kNumCrossovers> xo = params.crossover;
+    for (int i = 1; i < kNumCrossovers; ++i)
+        xo[(size_t) i] = juce::jmax (xo[(size_t) i], xo[(size_t) i - 1] * 1.05f);
+
+    const float presCentre = params.vocalMode ? 5000.0f : 3800.0f;
+    constexpr float halfWidthOct = 1.0f / 6.0f;
+
+    for (int k = 0; k < numBins; ++k)
+    {
+        const float f  = juce::jmax (1.0f, binFrequency (k));
+        const float lf = std::log2 (f);
+
+        int band = 0;
+        while (band < kNumCrossovers && f >= xo[(size_t) band])
+            ++band;
+        binBand[(size_t) k] = band;
+
+        float s = params.bandStrength[(size_t) band];
+
+        // blend with neighbour near the crossover to avoid hard spectral edges
+        if (band > 0)
+        {
+            const float d = lf - std::log2 (xo[(size_t) band - 1]);
+            if (d < halfWidthOct)
+            {
+                const float t = 0.5f + 0.5f * d / halfWidthOct;
+                s = lerp (params.bandStrength[(size_t) band - 1], s, t);
+            }
+        }
+        if (band < kNumCrossovers)
+        {
+            const float d = std::log2 (xo[(size_t) band]) - lf;
+            if (d < halfWidthOct)
+            {
+                const float t = 0.5f + 0.5f * d / halfWidthOct;
+                s = lerp (params.bandStrength[(size_t) band + 1], s, t);
+            }
+        }
+        binStrength[(size_t) k] = s;
+
+        const float po = std::log2 (f / presCentre);
+        binPresence[(size_t) k] = std::exp (-0.5f * po * po / (0.9f * 0.9f));
+    }
+}
+
+//==============================================================================
+void DereverbEngine::updateDecayTracker (AnalysisState& st, const float* power) noexcept
+{
+    const float hopSec = (float) hop / (float) sampleRate;
+    const float smoothCoef = 1.0f - std::exp (-hopSec / 1.5f);
+
+    for (int b = 0; b < kNumDecayBands; ++b)
+    {
+        const int k0 = decayBandEdges[(size_t) b];
+        const int k1 = decayBandEdges[(size_t) b + 1];
+        if (k1 <= k0)
+            continue;
+
+        double sum = 0.0;
+        for (int k = k0; k < k1; ++k)
+            sum += power[k];
+
+        const float e = toDb ((float) (sum / (double) (k1 - k0)));
+
+        auto& ring = st.bandHistDb[(size_t) b];
+        const int M = (int) ring.size();
+        int& pos = st.bandHistPos[(size_t) b];
+        ring[(size_t) pos] = e;
+        pos = (pos + 1) % M;
+
+        // noise-floor tracker: instant fall, slow rise (~3 dB/s)
+        float& floorDb = st.bandFloorDb[(size_t) b];
+        floorDb = (e < floorDb) ? e : floorDb + 3.0f * hopSec;
+
+        if (st.cooldown[(size_t) b] > 0)
+        {
+            --st.cooldown[(size_t) b];
+        }
+        else
+        {
+            // ordered copy oldest -> newest
+            std::array<float, 64> v {};
+            const int m = juce::jmin (M, 64);
+            for (int i = 0; i < m; ++i)
+                v[(size_t) i] = ring[(size_t) ((pos + i) % M)];
+
+            bool monotonic = true;
+            for (int i = 1; i < m && monotonic; ++i)
+                monotonic = v[(size_t) i] <= v[(size_t) i - 1] + 0.5f;
+
+            const float drop = v[0] - v[(size_t) m - 1];
+
+            if (monotonic && drop >= 4.0f
+                && v[0] > floorDb + 25.0f
+                && v[(size_t) m - 1] > floorDb + 8.0f)
+            {
+                // least-squares slope + linearity check
+                const float xm = 0.5f * (float) (m - 1);
+                float ym = 0.0f;
+                for (int i = 0; i < m; ++i) ym += v[(size_t) i];
+                ym /= (float) m;
+
+                float sxy = 0.0f, sxx = 0.0f;
+                for (int i = 0; i < m; ++i)
+                {
+                    const float dx = (float) i - xm;
+                    sxy += dx * (v[(size_t) i] - ym);
+                    sxx += dx * dx;
+                }
+                const float slope = sxy / juce::jmax (sxx, 1.0e-6f);     // dB per frame
+
+                float res = 0.0f;
+                for (int i = 0; i < m; ++i)
+                {
+                    const float r = v[(size_t) i] - (ym + slope * ((float) i - xm));
+                    res += r * r;
+                }
+                res = std::sqrt (res / (float) m);
+
+                if (slope < -0.01f && res < 1.2f)
+                {
+                    const float t60 = (-60.0f / slope) * hopSec;
+                    if (t60 > 0.08f && t60 < 6.0f)
+                    {
+                        auto& est = st.t60Estimates[(size_t) b];
+                        est[(size_t) st.t60EstPos[(size_t) b]] = t60;
+                        st.t60EstPos[(size_t) b] = (st.t60EstPos[(size_t) b] + 1) % (int) est.size();
+                        st.t60EstCount[(size_t) b] = juce::jmin (st.t60EstCount[(size_t) b] + 1, (int) est.size());
+                        st.cooldown[(size_t) b] = M / 2;
+                    }
+                }
+            }
+        }
+
+        // target = 30th percentile of collected decay estimates (offsets bias long, so stay low)
+        const int cnt = st.t60EstCount[(size_t) b];
+        if (cnt >= 4)
+        {
+            std::array<float, 48> tmp {};
+            for (int i = 0; i < cnt; ++i)
+                tmp[(size_t) i] = st.t60Estimates[(size_t) b][(size_t) i];
+
+            const int nth = juce::jlimit (0, cnt - 1, (int) std::floor (0.3f * (float) cnt));
+            std::nth_element (tmp.begin(), tmp.begin() + nth, tmp.begin() + cnt);
+            st.bandT60[(size_t) b] += (tmp[(size_t) nth] - st.bandT60[(size_t) b]) * smoothCoef;
+        }
+    }
+}
+
+//==============================================================================
+void DereverbEngine::computeGains (AnalysisState& st, const float* power) noexcept
+{
+    const float fs     = (float) sampleRate;
+    const float hopSec = (float) hop / fs;
+    const bool  vocal  = params.vocalMode;
+
+    if (params.autoDecay)
+        updateDecayTracker (st, power);
+
+    // ---- per-band T60 -> global (median of valid bands) --------------------
+    std::array<float, kNumDecayBands> t60b {};
+    {
+        std::array<float, kNumDecayBands> sorted {};
+        int n = 0;
+        for (int b = 0; b < kNumDecayBands; ++b)
+            if (decayBandEdges[(size_t) b + 1] > decayBandEdges[(size_t) b])
+                sorted[(size_t) n++] = st.bandT60[(size_t) b];
+
+        float globalT60 = 0.7f;
+        if (n > 0)
+        {
+            std::nth_element (sorted.begin(), sorted.begin() + n / 2, sorted.begin() + n);
+            globalT60 = sorted[(size_t) n / 2];
+        }
+
+        for (int b = 0; b < kNumDecayBands; ++b)
+            t60b[(size_t) b] = params.autoDecay ? juce::jlimit (0.1f, 5.0f, 0.5f * st.bandT60[(size_t) b] + 0.5f * globalT60)
+                                                : juce::jlimit (0.1f, 8.0f, params.manualT60);
+
+        if (&st == &states[0])
+            meterT60.store (params.autoDecay ? globalT60 : params.manualT60, std::memory_order_relaxed);
+    }
+
+    // ---- early / late boundary --------------------------------------------
+    const float tBoundary = lerp (0.080f, 0.020f, params.early) + (vocal ? 0.012f : 0.0f);
+    const int   Ne        = juce::jlimit (1, histDepth - 1, (int) std::round (tBoundary / hopSec));
+    const float tNe       = (float) Ne * hopSec;
+
+    // ---- smoothed power history -------------------------------------------
+    const float aS = std::exp (-hopSec / 0.015f);
+    for (int k = 0; k < numBins; ++k)
+        st.smoothPow[(size_t) k] = aS * st.smoothPow[(size_t) k] + (1.0f - aS) * power[k];
+
+    std::copy (st.smoothPow.begin(), st.smoothPow.end(), st.hist[(size_t) st.histPos].begin());
+    const auto& delayed = st.hist[(size_t) ((st.histPos - Ne + histDepth) % histDepth)];
+    st.histPos = (st.histPos + 1) % histDepth;
+
+    // ---- gain law constants -----------------------------------------------
+    const float alphaDD   = vocal ? 0.965f : 0.93f;
+    const float modeOS    = vocal ? 0.85f : 1.0f;
+    const float exponent  = params.amount;
+    const float tail      = params.tail;
+    const float releaseS  = 0.004f + tail * tail * 0.35f;
+    const float aRel      = std::exp (-hopSec / releaseS);
+    const float aAtt      = std::exp (-hopSec / 0.004f);
+    const float presAmt   = params.presence * 0.55f;
+
+    auto* G = st.gainCore.data();
+
+    for (int k = 0; k < numBins; ++k)
+    {
+        const int   db   = binDecayBand[(size_t) k];
+        const float fr   = binDecayFrac[(size_t) k];
+        const float t60  = lerp (t60b[(size_t) db], t60b[(size_t) db + 1], fr);
+        const float decay = std::pow (10.0f, -6.0f * tNe / t60);     // energy decay over Ne frames
+
+        const float lam  = decay * delayed[(size_t) k];
+        st.lambda[(size_t) k] = lam;
+
+        const float beta = binStrength[(size_t) k] * modeOS * kOverSub;
+        const float lamW = lam * beta + kEps;
+
+        const float P     = power[k];
+        const float gamma = juce::jmin (P / lamW, 1.0e4f);
+        const float prevG = st.prevWiener[(size_t) k];
+        float xi = alphaDD * prevG * prevG * st.prevPow[(size_t) k] / lamW
+                 + (1.0f - alphaDD) * juce::jmax (gamma - 1.0f, 0.0f);
+        xi = juce::jmax (xi, kMinPriori);
+
+        const float w = xi / (1.0f + xi);
+        st.prevWiener[(size_t) k] = w;
+        st.prevPow[(size_t) k]    = P;
+
+        G[k] = (beta <= 0.0f) ? 1.0f : w;
+    }
+
+    // light 3-tap frequency smoothing (reduces musical noise)
+    {
+        float prev = G[0];
+        for (int k = 1; k < numBins - 1; ++k)
+        {
+            const float cur = G[k];
+            G[k] = 0.25f * prev + 0.5f * cur + 0.25f * G[k + 1];
+            prev = cur;
+        }
+    }
+
+    for (int k = 0; k < numBins; ++k)
+    {
+        float g = juce::jmax (kGainFloor, std::pow (juce::jlimit (kGainFloor, 1.0f, G[k]), exponent));
+
+        if (params.bandBypass[(size_t) binBand[(size_t) k]])
+            g = 1.0f;
+
+        // tail smoothing: fast attack, programme-dependent release
+        float& gs = st.smoothedGain[(size_t) k];
+        gs = (g > gs) ? aAtt * gs + (1.0f - aAtt) * g
+                      : aRel * gs + (1.0f - aRel) * g;
+
+        G[k] = gs;
+        st.gainOut[(size_t) k] = params.bandBypass[(size_t) binBand[(size_t) k]]
+                                   ? 1.0f
+                                   : gs * (1.0f + presAmt * binPresence[(size_t) k]);
+    }
+}
+
+//==============================================================================
+void DereverbEngine::processFrame (int numChannels) noexcept
+{
+    updateBinMaps();
+
+    // ---- analysis ------------------------------------------------------------
+    for (int ch = 0; ch < numChannels; ++ch)
+    {
+        auto* s  = spec[(size_t) ch].data();
+        auto* in = inFifo[(size_t) ch].data();
+
+        for (int j = 0; j < fftSize; ++j)
+            s[j] = in[(fifoPos + j) % fftSize] * window[(size_t) j];
+        std::fill (s + fftSize, s + 2 * fftSize, 0.0f);
+
+        fft->performRealOnlyForwardTransform (s, true);
+
+        auto* pw = chanPow[(size_t) ch].data();
+        for (int k = 0; k < numBins; ++k)
+            pw[k] = s[2 * k] * s[2 * k] + s[2 * k + 1] * s[2 * k + 1];
+    }
+
+    const bool linked = params.stereoLink || numChannels == 1;
+
+    if (linked)
+    {
+        const float scale = 1.0f / (float) numChannels;
+        for (int k = 0; k < numBins; ++k)
+        {
+            float sum = 0.0f;
+            for (int ch = 0; ch < numChannels; ++ch)
+                sum += chanPow[(size_t) ch][(size_t) k];
+            linkedPow[(size_t) k] = sum * scale;
+        }
+        computeGains (states[0], linkedPow.data());
+    }
+    else
+    {
+        for (int ch = 0; ch < numChannels; ++ch)
+            computeGains (states[(size_t) ch], chanPow[(size_t) ch].data());
+    }
+
+    // ---- synthesis -------------------------------------------------------------
+    bool anySolo = false;
+    for (auto s : params.bandSolo) anySolo = anySolo || s;
+
+    const bool monitorDelta = params.monitor == 1;
+    std::fill (outPowAcc.begin(), outPowAcc.end(), 0.0f);
+
+    for (int ch = 0; ch < numChannels; ++ch)
+    {
+        const auto& st = states[linked ? 0 : (size_t) ch];
+        auto* s = spec[(size_t) ch].data();
+
+        for (int k = 0; k < numBins; ++k)
+        {
+            const int band = binBand[(size_t) k];
+            float g;
+
+            if (params.bandBypass[(size_t) band])
+                g = monitorDelta ? 0.0f : 1.0f;
+            else if (monitorDelta || params.bandDelta[(size_t) band])
+                g = 1.0f - st.gainCore[(size_t) k];
+            else
+                g = st.gainOut[(size_t) k];
+
+            if (anySolo && ! params.bandSolo[(size_t) band])
+                g = 0.0f;
+
+            s[2 * k]     *= g;
+            s[2 * k + 1] *= g;
+            outPowAcc[(size_t) k] += s[2 * k] * s[2 * k] + s[2 * k + 1] * s[2 * k + 1];
+        }
+
+        // zero the mirrored half before inverse (JUCE rebuilds it from the first half)
+        std::fill (s + 2 * numBins, s + 2 * fftSize, 0.0f);
+        fft->performRealOnlyInverseTransform (s);
+
+        auto* out = outFifo[(size_t) ch].data();
+        constexpr float olaScale = 0.5f;   // sum of Hann at 75 % overlap = 2
+        for (int j = 0; j < fftSize; ++j)
+            out[(fifoPos + j) % fftSize] += s[j] * window[(size_t) j] * olaScale;
+    }
+
+    // ---- meters ----------------------------------------------------------------
+    if (numChannels > 1)
+    {
+        const float scale = 1.0f / (float) numChannels;
+        for (auto& v : outPowAcc) v *= scale;
+    }
+
+    const float* inPow = linked ? linkedPow.data() : chanPow[0].data();
+    updateMeters (inPow, outPowAcc.data(), states[0].lambda.data());
+}
+
+void DereverbEngine::updateMeters (const float* inPow, const float* outPow, const float* lambda) noexcept
+{
+    // spectrum display (dB re. full-scale sine: |X|^2 of a full-scale sine with sqrt-Hann ~ (N/4)^2 * 0.5)
+    const float ref = 1.0f / (0.125f * (float) fftSize * (float) fftSize * 0.25f);
+
+    for (int i = 0; i < kNumDisplayBins; ++i)
+    {
+        float pi = 0.0f, po = 0.0f, pl = 0.0f;
+        for (int k = displayBinLo[(size_t) i]; k <= displayBinHi[(size_t) i]; ++k)
+        {
+            pi = juce::jmax (pi, inPow[k]);
+            po = juce::jmax (po, outPow[k]);
+            pl = juce::jmax (pl, lambda[k]);
+        }
+        displayIn[(size_t) i].store (toDb (pi * ref), std::memory_order_relaxed);
+        displayOut[(size_t) i].store (toDb (po * ref), std::memory_order_relaxed);
+        displayReverb[(size_t) i].store (toDb (pl * ref), std::memory_order_relaxed);
+    }
+
+    double sIn = 0.0, sOut = 0.0;
+    for (int k = 1; k < numBins; ++k)
+    {
+        sIn  += inPow[k];
+        sOut += outPow[k];
+    }
+
+    float red = 0.0f;
+    if (toDb ((float) sIn * ref) > -80.0f)
+        red = juce::jlimit (-40.0f, 6.0f, toDb ((float) sOut) - toDb ((float) sIn));
+
+    reductionSmooth += (red - reductionSmooth) * 0.35f;
+    meterReductionDb.store (reductionSmooth, std::memory_order_relaxed);
+}
+
+} // namespace alpha

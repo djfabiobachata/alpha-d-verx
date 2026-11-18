@@ -1,0 +1,19 @@
+ALPHA D-VERX - Installazione su macOS
+=====================================
+
+Automatica
+  Doppio clic su install-macos.command.
+  Se macOS lo blocca: tasto destro > Apri > Apri.
+
+Manuale
+  "Alpha D-VERX.vst3"      ->  ~/Library/Audio/Plug-Ins/VST3/
+  "Alpha D-VERX.component" ->  ~/Library/Audio/Plug-Ins/Components/
+  Poi nel Terminale:
+      xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/"Alpha D-VERX.vst3"
+      xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/"Alpha D-VERX.component"
+
+Il binario e' Universal (Apple Silicon + Intel).
+
+DAW supportate: FL Studio (VST3/AU), Logic Pro e GarageBand (AU), Ableton Live,
+Cubase, Studio One, Reaper, Bitwig, Pro Tools no (serve AAX), DaVinci Resolve /
+Fairlight (VST3 o AU), Final Cut Pro (AU), Premiere Pro / Audition (VST3/AU).
