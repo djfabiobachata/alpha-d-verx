@@ -22,8 +22,9 @@ Ogni push su `main` compila automaticamente il plug-in con GitHub Actions:
 2. In fondo alla pagina, sezione **Artifacts**, scarica `Alpha-D-VERX-Windows` o `Alpha-D-VERX-macOS`.
 3. Dentro lo zip trovi il plug-in, lo standalone e lo script di installazione.
 
-Per pubblicare una release con i file scaricabili: crea un tag `v1.0.0` e fai push
-(`git tag v1.0.0 && git push origin v1.0.0`). La release appare nella pagina *Releases*.
+Le versioni stabili sono nella pagina **Releases** del repository. Quando la versione in
+`CMakeLists.txt` cambia (es. `1.1.0` → `1.2.0`) e arriva su `main`, GitHub Actions compila,
+valida e pubblica automaticamente la nuova release con gli zip per Windows e macOS.
 
 ## Installazione
 
