@@ -8,7 +8,7 @@ endif()
 # Static MSVC runtime: no Visual C++ redistributable needed on the user's machine
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-project(ALPHA_D_VERX VERSION 1.0.0 LANGUAGES C CXX)
+project(ALPHA_D_VERX VERSION 1.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -100,4 +100,11 @@ if(ALPHA_BUILD_TESTS)
     target_sources(AlphaDVerxTest PRIVATE tests/EngineTest.cpp ${ALPHA_DSP_SOURCES})
     target_compile_definitions(AlphaDVerxTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
     target_link_libraries(AlphaDVerxTest PRIVATE juce::juce_dsp juce::juce_recommended_config_flags)
+
+    # objective benchmark: SDR / log-spectral distance / tail reduction vs. the dry voice
+    # (set ORACLE=1 to print the ideal-mask upper bound)
+    juce_add_console_app(AlphaDVerxBenchmark PRODUCT_NAME "AlphaDVerxBenchmark")
+    target_sources(AlphaDVerxBenchmark PRIVATE tests/DereverbBenchmark.cpp ${ALPHA_DSP_SOURCES})
+    target_compile_definitions(AlphaDVerxBenchmark PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+    target_link_libraries(AlphaDVerxBenchmark PRIVATE juce::juce_dsp juce::juce_recommended_config_flags)
 endif()

@@ -35,6 +35,34 @@ static constexpr int kNumCrossovers  = kNumBands - 1;
 static constexpr int kNumDisplayBins = 160;
 static constexpr int kNumDecayBands  = 8;
 
+/** Internal tuning constants (exposed so the offline benchmark can explore them). */
+struct EngineTuning
+{
+    float kappaMin      = 0.55f;   // DRR weighting at EARLY = 0   (close-mic friendly)
+    float kappaMax      = 1.00f;   // DRR weighting at EARLY = 100 (classic Lebart model)
+    float overSub       = 1.6f;
+    float onsetRatio    = 2.0f;    // power rise vs. recent average that marks direct sound
+    float onsetFloor    = 0.55f;   // minimum gain on detected onsets
+    float mnThreshold   = 0.40f;   // musical-noise post-filter: frame SRR threshold
+    float mnWidth       = 10.0f;   // musical-noise post-filter: max half-width (bins @ 48k/2048)
+    float percentile    = 0.30f;   // T60 tracker percentile
+    float decayWindow   = 0.15f;   // seconds of free decay analysed per estimate
+    float minPriori     = 0.0032f; // minimum a-priori SRR (~ -25 dB)
+    float alphaDialog   = 0.93f;   // decision-directed smoothing (dialogue)
+    float alphaVocal    = 0.965f;  // decision-directed smoothing (vocal)
+    float offsetZeta    = 0.35f;   // frame SRR below which the release becomes fast (voice offset)
+    float fastRelease   = 0.006f;  // seconds
+    bool  useOffsetRelease = true;
+    float berouti       = 2.0f;    // extra over-subtraction applied where the bin is reverb-dominated
+    float attackSec     = 0.030f;  // gain attack for non-onset bins (onsets open instantly)
+    int   gainLaw       = 0;       // 0 = decision-directed Wiener, 1 = smoothed power subtraction, 2 = blend
+    bool  useRecursive  = true;
+    bool  useOnset      = true;
+    bool  useMusicalNoise = true;
+};
+
+EngineTuning& engineTuning() noexcept;
+
 struct EngineParams
 {
     float amount = 0.8f;                         // 0..1   main de-reverb amount
@@ -82,6 +110,10 @@ private:
     struct AnalysisState
     {
         std::vector<float> smoothPow;          // S(k,n)
+        std::vector<float> prevSmooth;         // S(k,n-1)
+        std::vector<float> revRec;             // recursive reverberant PSD (stage 1)
+        std::vector<float> scratch;            // gain smoothing workspace
+        std::vector<unsigned char> onset;      // bins flagged as direct-sound onsets this frame
         std::vector<std::vector<float>> hist;  // ring of S(k, n-i)
         int histPos = 0;
         std::vector<float> prevWiener;         // G(k, n-1)

@@ -14,12 +14,16 @@ namespace alpha
 namespace
 {
     constexpr float kEps        = 1.0e-20f;
-    constexpr float kOverSub    = 1.6f;     // compensates the model's tendency to under-estimate late reverb
-    constexpr float kMinPriori  = 0.0032f;  // ~ -25 dB minimum a-priori SRR
     constexpr float kGainFloor  = 0.01f;    // -40 dB absolute floor
 
     inline float lerp (float a, float b, float t) noexcept { return a + (b - a) * t; }
     inline float toDb (float p) noexcept                    { return 10.0f * std::log10 (p + kEps); }
+}
+
+EngineTuning& engineTuning() noexcept
+{
+    static EngineTuning t;
+    return t;
 }
 
 DereverbEngine::DereverbEngine()
@@ -68,11 +72,15 @@ void DereverbEngine::allocate()
 
     const float hopSec = (float) hop / (float) sampleRate;
     histDepth = juce::jmax (4, (int) std::ceil (0.12f / hopSec) + 2);
-    const int decayWin = juce::jmax (5, (int) std::round (0.15f / hopSec));
+    const int decayWin = juce::jlimit (5, 64, (int) std::round (engineTuning().decayWindow / hopSec));
 
     for (auto& st : states)
     {
         st.smoothPow.assign ((size_t) numBins, 0.0f);
+        st.prevSmooth.assign ((size_t) numBins, 0.0f);
+        st.revRec.assign ((size_t) numBins, 0.0f);
+        st.scratch.assign ((size_t) numBins + 1, 0.0f);
+        st.onset.assign ((size_t) numBins, 0);
         st.hist.assign ((size_t) histDepth, std::vector<float> ((size_t) numBins, 0.0f));
         st.prevWiener.assign ((size_t) numBins, 1.0f);
         st.prevPow.assign ((size_t) numBins, 0.0f);
@@ -141,6 +149,8 @@ void DereverbEngine::reset()
     for (auto& st : states)
     {
         std::fill (st.smoothPow.begin(), st.smoothPow.end(), 0.0f);
+        std::fill (st.prevSmooth.begin(), st.prevSmooth.end(), 0.0f);
+        std::fill (st.revRec.begin(), st.revRec.end(), 0.0f);
         for (auto& h : st.hist) std::fill (h.begin(), h.end(), 0.0f);
         st.histPos = 0;
         std::fill (st.prevWiener.begin(), st.prevWiener.end(), 1.0f);
@@ -354,7 +364,7 @@ void DereverbEngine::updateDecayTracker (AnalysisState& st, const float* power) 
             for (int i = 0; i < cnt; ++i)
                 tmp[(size_t) i] = st.t60Estimates[(size_t) b][(size_t) i];
 
-            const int nth = juce::jlimit (0, cnt - 1, (int) std::floor (0.3f * (float) cnt));
+            const int nth = juce::jlimit (0, cnt - 1, (int) std::floor (engineTuning().percentile * (float) cnt));
             std::nth_element (tmp.begin(), tmp.begin() + nth, tmp.begin() + cnt);
             st.bandT60[(size_t) b] += (tmp[(size_t) nth] - st.bandT60[(size_t) b]) * smoothCoef;
         }
@@ -395,67 +405,175 @@ void DereverbEngine::computeGains (AnalysisState& st, const float* power) noexce
             meterT60.store (params.autoDecay ? globalT60 : params.manualT60, std::memory_order_relaxed);
     }
 
+    const auto& tun = engineTuning();
+
     // ---- early / late boundary --------------------------------------------
     const float tBoundary = lerp (0.080f, 0.020f, params.early) + (vocal ? 0.012f : 0.0f);
     const int   Ne        = juce::jlimit (1, histDepth - 1, (int) std::round (tBoundary / hopSec));
-    const float tNe       = (float) Ne * hopSec;
 
-    // ---- smoothed power history -------------------------------------------
+    // DRR weighting of the reverberant model (Habets' generalised model):
+    // kappa < 1 assumes a stronger direct path (close microphone) and avoids eating the voice.
+    const float kappa = tun.useRecursive ? lerp (tun.kappaMin, tun.kappaMax, params.early) : 1.0f;
+
+    // ---- stage 1: smoothed power + recursive reverberant PSD ---------------
     const float aS = std::exp (-hopSec / 0.015f);
     for (int k = 0; k < numBins; ++k)
-        st.smoothPow[(size_t) k] = aS * st.smoothPow[(size_t) k] + (1.0f - aS) * power[k];
+    {
+        st.prevSmooth[(size_t) k] = st.smoothPow[(size_t) k];
+        st.smoothPow[(size_t) k]  = aS * st.smoothPow[(size_t) k] + (1.0f - aS) * power[k];
+    }
 
-    std::copy (st.smoothPow.begin(), st.smoothPow.end(), st.hist[(size_t) st.histPos].begin());
-    const auto& delayed = st.hist[(size_t) ((st.histPos - Ne + histDepth) % histDepth)];
+    auto t60ForBin = [&] (int k)
+    {
+        const int   db = binDecayBand[(size_t) k];
+        const float fr = binDecayFrac[(size_t) k];
+        return lerp (t60b[(size_t) db], t60b[(size_t) db + 1], fr);
+    };
+
+    auto& histNow = st.hist[(size_t) st.histPos];
+    for (int k = 0; k < numBins; ++k)
+    {
+        if (tun.useRecursive)
+        {
+            const float a1 = std::pow (10.0f, -6.0f * hopSec / t60ForBin (k));    // energy decay per hop
+            float r = a1 * ((1.0f - kappa) * st.revRec[(size_t) k] + kappa * st.prevSmooth[(size_t) k]);
+            r = juce::jmin (r, st.smoothPow[(size_t) k] * 1.25f);                   // reverb cannot exceed what we hear
+            st.revRec[(size_t) k] = r;
+            histNow[(size_t) k] = r;
+        }
+        else
+        {
+            histNow[(size_t) k] = st.smoothPow[(size_t) k];
+        }
+    }
+
+    const int lag = tun.useRecursive ? juce::jmax (0, Ne - 1) : Ne;
+    const auto& delayed = st.hist[(size_t) ((st.histPos - lag + histDepth) % histDepth)];
+    const float tLag = (float) lag * hopSec;
     st.histPos = (st.histPos + 1) % histDepth;
 
     // ---- gain law constants -----------------------------------------------
-    const float alphaDD   = vocal ? 0.965f : 0.93f;
+    const float alphaDD   = vocal ? tun.alphaVocal : tun.alphaDialog;
     const float modeOS    = vocal ? 0.85f : 1.0f;
     const float exponent  = params.amount;
     const float tail      = params.tail;
     const float releaseS  = 0.004f + tail * tail * 0.35f;
-    const float aRel      = std::exp (-hopSec / releaseS);
-    const float aAtt      = std::exp (-hopSec / 0.004f);
+    float       aRel      = std::exp (-hopSec / releaseS);
+    const float aAtt      = std::exp (-hopSec / juce::jmax (0.001f, tun.attackSec));
     const float presAmt   = params.presence * 0.55f;
 
     auto* G = st.gainCore.data();
+    double frameNum = 0.0, frameDen = 0.0;
+    const int kLow = juce::jmax (1, (int) std::round (100.0f * (float) fftSize / fs));
 
+    // ---- stage 2: decision-directed Wiener gain + onset protection ---------
     for (int k = 0; k < numBins; ++k)
     {
-        const int   db   = binDecayBand[(size_t) k];
-        const float fr   = binDecayFrac[(size_t) k];
-        const float t60  = lerp (t60b[(size_t) db], t60b[(size_t) db + 1], fr);
-        const float decay = std::pow (10.0f, -6.0f * tNe / t60);     // energy decay over Ne frames
-
-        const float lam  = decay * delayed[(size_t) k];
+        const float decay = std::pow (10.0f, -6.0f * tLag / t60ForBin (k));
+        const float lam   = decay * delayed[(size_t) k];
         st.lambda[(size_t) k] = lam;
 
-        const float beta = binStrength[(size_t) k] * modeOS * kOverSub;
+        const float P     = power[k];
+
+        // Berouti-style SRR-dependent over-subtraction: bins whose recent energy is close to the
+        // predicted reverb get suppressed harder, bins clearly carrying voice are left alone.
+        const float srrDb = 10.0f * std::log10 ((0.5f * P + 0.5f * st.smoothPow[(size_t) k] + kEps) / (lam + kEps));
+        const float extra = 1.0f + tun.berouti * juce::jlimit (0.0f, 1.0f, (6.0f - srrDb) / 12.0f);
+
+        const float beta = binStrength[(size_t) k] * modeOS * tun.overSub * extra;
         const float lamW = lam * beta + kEps;
 
-        const float P     = power[k];
         const float gamma = juce::jmin (P / lamW, 1.0e4f);
         const float prevG = st.prevWiener[(size_t) k];
         float xi = alphaDD * prevG * prevG * st.prevPow[(size_t) k] / lamW
                  + (1.0f - alphaDD) * juce::jmax (gamma - 1.0f, 0.0f);
-        xi = juce::jmax (xi, kMinPriori);
+        xi = juce::jmax (xi, tun.minPriori);
 
-        const float w = xi / (1.0f + xi);
+        float w = xi / (1.0f + xi);
+
+        if (tun.gainLaw != 0)
+        {
+            // power subtraction on a lightly smoothed periodogram (less variance -> less musical noise)
+            const float Ps = 0.5f * P + 0.5f * st.smoothPow[(size_t) k];
+            const float ss = std::sqrt (juce::jmax (1.0f - lamW / (Ps + kEps), tun.minPriori));
+            w = (tun.gainLaw == 1) ? ss : std::sqrt (w * ss);
+        }
+
+        // reverberation is smooth: a sudden rise of energy can only be direct sound
+        if (tun.useOnset && beta > 0.0f)
+        {
+            const float rise = P / (tun.onsetRatio * st.prevSmooth[(size_t) k] + lam + kEps);
+            st.onset[(size_t) k] = rise > 1.0f ? 1 : 0;
+            if (rise > 1.0f)
+                w = juce::jmax (w, juce::jmin (1.0f, tun.onsetFloor + 0.25f * std::log2 (rise)));
+        }
+        else
+        {
+            st.onset[(size_t) k] = 0;
+        }
+
         st.prevWiener[(size_t) k] = w;
         st.prevPow[(size_t) k]    = P;
 
         G[k] = (beta <= 0.0f) ? 1.0f : w;
+
+        if (k >= kLow)
+        {
+            frameNum += (double) (G[k] * P);
+            frameDen += (double) P;
+        }
     }
 
-    // light 3-tap frequency smoothing (reduces musical noise)
+    // ---- musical-noise post-filter (Esch & Vary style) ---------------------
+    // In frames that are mostly reverb, isolated surviving bins ("birdies") are
+    // averaged with their neighbours; voiced frames keep full resolution.
+    int halfWidth = 1;
+    const float zeta = frameDen > 1.0e-12 ? (float) (frameNum / frameDen) : 0.0f;
+
+    // offset-aware release: once the frame is dominated by reverb (voice has stopped)
+    // the gain may fall quickly, so the loudest part of the tail is not let through;
+    // while the voice is present the slow release keeps the sound smooth.
+    if (tun.useOffsetRelease)
     {
-        float prev = G[0];
-        for (int k = 1; k < numBins - 1; ++k)
+        const float t = juce::jlimit (0.0f, 1.0f, zeta / tun.offsetZeta);
+        const float rel = lerp (juce::jmin (tun.fastRelease, releaseS), releaseS, t * t);
+        aRel = std::exp (-hopSec / rel);
+    }
+
+    if (tun.useMusicalNoise && frameDen > 1.0e-12)
+    {
+        if (zeta < tun.mnThreshold)
         {
-            const float cur = G[k];
-            G[k] = 0.25f * prev + 0.5f * cur + 0.25f * G[k + 1];
-            prev = cur;
+            const float binScale = (float) fftSize / 2048.0f * 48000.0f / fs;
+            halfWidth = juce::jmax (1, (int) std::round (tun.mnWidth * binScale * (1.0f - zeta / tun.mnThreshold)));
+        }
+    }
+
+    {
+        // moving average via prefix sums (tapered 3-tap when halfWidth == 1)
+        auto& pre = st.scratch;
+        pre[0] = 0.0f;
+        for (int k = 0; k < numBins; ++k)
+            pre[(size_t) k + 1] = pre[(size_t) k] + G[k];
+
+        if (halfWidth <= 1)
+        {
+            float prev = G[0];
+            for (int k = 1; k < numBins - 1; ++k)
+            {
+                const float cur = G[k];
+                G[k] = 0.25f * prev + 0.5f * cur + 0.25f * G[k + 1];
+                prev = cur;
+            }
+        }
+        else
+        {
+            for (int k = 0; k < numBins; ++k)
+            {
+                const int a = juce::jmax (0, k - halfWidth), b = juce::jmin (numBins - 1, k + halfWidth);
+                const float avg = (pre[(size_t) b + 1] - pre[(size_t) a]) / (float) (b - a + 1);
+                G[k] = juce::jmin (G[k], avg);    // only pulls isolated peaks down
+            }
         }
     }
 
@@ -468,8 +586,10 @@ void DereverbEngine::computeGains (AnalysisState& st, const float* power) noexce
 
         // tail smoothing: fast attack, programme-dependent release
         float& gs = st.smoothedGain[(size_t) k];
-        gs = (g > gs) ? aAtt * gs + (1.0f - aAtt) * g
-                      : aRel * gs + (1.0f - aRel) * g;
+        if (g > gs)
+            gs = st.onset[(size_t) k] ? g : aAtt * gs + (1.0f - aAtt) * g;
+        else
+            gs = aRel * gs + (1.0f - aRel) * g;
 
         G[k] = gs;
         st.gainOut[(size_t) k] = params.bandBypass[(size_t) binBand[(size_t) k]]

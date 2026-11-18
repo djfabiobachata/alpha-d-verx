@@ -31,6 +31,8 @@ jobs:
         run: cmake --build build --parallel
       - name: Run engine test
         run: ./build/AlphaDVerxTest_artefacts/Release/AlphaDVerxTest
+      - name: Run benchmark
+        run: ./build/AlphaDVerxBenchmark_artefacts/Release/AlphaDVerxBenchmark
 
   # ---------------------------------------------------------------------------
   windows:
@@ -114,11 +116,14 @@ jobs:
     needs: [ dsp-test, windows, macos ]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
           path: dist
       - uses: softprops/action-gh-release@v2
         with:
+          name: Alpha D-VERX ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
           files: |
             dist/Alpha-D-VERX-Windows/Alpha-D-VERX-Windows.zip
             dist/Alpha-D-VERX-macOS/Alpha-D-VERX-macOS.zip
