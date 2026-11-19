@@ -8,7 +8,7 @@ endif()
 # Static MSVC runtime: no Visual C++ redistributable needed on the user's machine
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-project(ALPHA_D_VERX VERSION 1.1.0 LANGUAGES C CXX)
+project(ALPHA_D_VERX VERSION 1.1.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

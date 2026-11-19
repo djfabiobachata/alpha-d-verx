@@ -1,8 +1,14 @@
-ALPHA D-VERX - Installazione su Windows
-=======================================
+ALPHA D-VERX - Installazione su Windows / Installation on Windows
+=================================================================
+
+---------------------------------------------------------------
+ITALIANO
+---------------------------------------------------------------
 
 Automatica
   Doppio clic su install-windows.bat (chiede i permessi di amministratore).
+  Se compare "Windows ha protetto il PC": Ulteriori informazioni > Esegui comunque.
+  (Il plug-in non e' firmato da Microsoft: e' normale per i plug-in indipendenti.)
 
 Manuale
   Copia la cartella "Alpha D-VERX.vst3" in:
@@ -24,3 +30,33 @@ Standalone
 Latenza
   Il plug-in dichiara la sua latenza (2048 campioni a 44.1/48 kHz, circa 43 ms):
   FL Studio, Resolve e tutte le DAW moderne la compensano automaticamente.
+
+---------------------------------------------------------------
+ENGLISH
+---------------------------------------------------------------
+
+Automatic
+  Double-click install-windows.bat (it asks for administrator rights).
+  If "Windows protected your PC" appears: More info > Run anyway.
+  (The plug-in is not signed by Microsoft: this is normal for independent plug-ins.)
+
+Manual
+  Copy the "Alpha D-VERX.vst3" folder to:
+      C:\Program Files\Common Files\VST3\
+
+FL Studio
+  Options > Manage plugins > "Find more plugins" (or "Find installed plugins").
+  You will then find it under Effects as "Alpha D-VERX". Use it as an insert
+  effect on the vocal channel in the Mixer.
+
+DaVinci Resolve (Fairlight)
+  Restart Resolve. In Preferences > Audio Plugins make sure the VST3 folder is
+  enabled, then you will find "Alpha D-VERX" in the audio effects library
+  (Fairlight FX / Audio FX) and in the Fairlight mixer as a track effect.
+
+Standalone
+  "Alpha D-VERX.exe" also works without a DAW (microphone input -> output).
+
+Latency
+  The plug-in reports its latency (2048 samples at 44.1/48 kHz, about 43 ms):
+  FL Studio, Resolve and all modern DAWs compensate for it automatically.

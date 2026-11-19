@@ -1,9 +1,26 @@
-ALPHA D-VERX - Installazione su macOS
-=====================================
+ALPHA D-VERX - Installazione su macOS / Installation on macOS
+=============================================================
 
-Automatica
-  Doppio clic su install-macos.command.
-  Se macOS lo blocca: tasto destro > Apri > Apri.
+---------------------------------------------------------------
+ITALIANO
+---------------------------------------------------------------
+
+IMPORTANTE - avviso "non puo' essere aperto" / "sviluppatore non verificato"
+  Il plug-in non e' notarizzato da Apple (serve un account Apple Developer a
+  pagamento), quindi macOS blocca i file scaricati da internet. Non e' un
+  problema del plug-in. Usa uno di questi due metodi:
+
+  Metodo 1 - Terminale (consigliato)
+    Apri Terminale (Cmd+Spazio, scrivi "Terminale") e incolla:
+
+      xattr -cr ~/Downloads/Alpha-D-VERX-macOS && bash ~/Downloads/Alpha-D-VERX-macOS/install-macos.command
+
+    (se hai decompresso lo zip in un'altra cartella, cambia il percorso)
+
+  Metodo 2 - senza Terminale
+    1. Doppio clic su install-macos.command, all'avviso premi "Fine".
+    2. Impostazioni di Sistema > Privacy e sicurezza, scorri in fondo.
+    3. Premi "Apri comunque", inserisci la password, poi "Apri".
 
 Manuale
   "Alpha D-VERX.vst3"      ->  ~/Library/Audio/Plug-Ins/VST3/
@@ -13,7 +30,47 @@ Manuale
       xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/"Alpha D-VERX.component"
 
 Il binario e' Universal (Apple Silicon + Intel).
+Dopo l'installazione riavvia la DAW. In FL Studio: Options > Manage plugins >
+Find more plugins.
 
 DAW supportate: FL Studio (VST3/AU), Logic Pro e GarageBand (AU), Ableton Live,
-Cubase, Studio One, Reaper, Bitwig, Pro Tools no (serve AAX), DaVinci Resolve /
-Fairlight (VST3 o AU), Final Cut Pro (AU), Premiere Pro / Audition (VST3/AU).
+Cubase, Studio One, Reaper, Bitwig, DaVinci Resolve / Fairlight (VST3 o AU),
+Final Cut Pro (AU), Premiere Pro / Audition (VST3/AU).
+Pro Tools non e' supportato (richiede il formato AAX).
+
+---------------------------------------------------------------
+ENGLISH
+---------------------------------------------------------------
+
+IMPORTANT - "cannot be opened" / "developer cannot be verified" warning
+  The plug-in is not notarized by Apple (that requires a paid Apple Developer
+  account), so macOS blocks files downloaded from the internet. Nothing is
+  wrong with the plug-in. Use one of these two methods:
+
+  Method 1 - Terminal (recommended)
+    Open Terminal (Cmd+Space, type "Terminal") and paste:
+
+      xattr -cr ~/Downloads/Alpha-D-VERX-macOS && bash ~/Downloads/Alpha-D-VERX-macOS/install-macos.command
+
+    (if you unzipped the file into another folder, change the path)
+
+  Method 2 - without Terminal
+    1. Double-click install-macos.command and click "Done" at the warning.
+    2. System Settings > Privacy & Security, scroll to the bottom.
+    3. Click "Open Anyway", enter your password, then "Open".
+
+Manual
+  "Alpha D-VERX.vst3"      ->  ~/Library/Audio/Plug-Ins/VST3/
+  "Alpha D-VERX.component" ->  ~/Library/Audio/Plug-Ins/Components/
+  Then in Terminal:
+      xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/"Alpha D-VERX.vst3"
+      xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/"Alpha D-VERX.component"
+
+The binary is Universal (Apple Silicon + Intel).
+After installing, restart your DAW. In FL Studio: Options > Manage plugins >
+Find more plugins.
+
+Supported hosts: FL Studio (VST3/AU), Logic Pro and GarageBand (AU), Ableton
+Live, Cubase, Studio One, Reaper, Bitwig, DaVinci Resolve / Fairlight (VST3 or
+AU), Final Cut Pro (AU), Premiere Pro / Audition (VST3/AU).
+Pro Tools is not supported (it requires the AAX format).
