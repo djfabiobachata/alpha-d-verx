@@ -38,6 +38,7 @@ private:
     AlphaDVerxProcessor& proc;
     alpha::AlphaLookAndFeel lnf;
     juce::Image chassisImage;
+    float chassisScale = 0.0f;     // physical pixels per faceplate unit of the cached chassis
 
     // top bar
     juce::ComboBox presetBox;
@@ -73,6 +74,7 @@ private:
     alpha::Terminal terminal;
 
     int lastPresetCounter = -1;
+    int tickCount = 0;
 
     // panel rectangles (faceplate coordinates)
     juce::Rectangle<int> rTop, rDereverb, rRoom, rDecay, rBands, rOutput;

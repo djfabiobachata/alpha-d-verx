@@ -1,4 +1,4 @@
-## Alpha D-VERX 1.1.1
+## Alpha D-VERX 1.1.2
 
 **[🇮🇹 Italiano](#italiano)** · **[🇬🇧 English](#english)**
 
@@ -19,6 +19,12 @@ xattr -cr ~/Downloads/Alpha-D-VERX-macOS && bash ~/Downloads/Alpha-D-VERX-macOS/
 Oppure: doppio clic su `install-macos.command` → *Fine* → *Impostazioni di Sistema → Privacy e sicurezza* → **Apri comunque**.
 
 **Installazione su Windows.** Doppio clic su `install-windows.bat`. Se compare "Windows ha protetto il PC": *Ulteriori informazioni → Esegui comunque*.
+
+**Novità 1.1.2 — molto più leggero**
+- **Interfaccia molto più leggera**: sfondo in cache alla risoluzione reale dello schermo (disegno dello sfondo ~4,5 volte più veloce), un solo timer invece di sei, ogni elemento si ridisegna solo se cambia, rendering Metal su macOS. Prima l'interfaccia ridisegnava quasi tutta la finestra decine di volte al secondo, rallentando il sistema e la DAW.
+- **Niente più picchi di CPU nell'audio**: il lavoro di ogni frame ora è distribuito sui blocchi audio successivi. Con buffer da 64 campioni a 96 kHz il blocco peggiore passa da ~450–680 µs (quasi tutto il tempo disponibile) a ~70–90 µs.
+- Calcoli interni ottimizzati (circa −25 % di CPU media), suono identico (stessi risultati nel benchmark).
+- La latenza passa a 2560 campioni a 48 kHz (~53 ms) ed è compensata automaticamente dalla DAW.
 
 **Novità 1.1.1**
 - Istruzioni, script di installazione e README ora anche in inglese.
@@ -50,6 +56,12 @@ xattr -cr ~/Downloads/Alpha-D-VERX-macOS && bash ~/Downloads/Alpha-D-VERX-macOS/
 Or: double-click `install-macos.command` → *Done* → *System Settings → Privacy & Security* → **Open Anyway**.
 
 **Installing on Windows.** Double-click `install-windows.bat`. If "Windows protected your PC" appears: *More info → Run anyway*.
+
+**What's new in 1.1.2 — much lighter**
+- **Much lighter interface**: background cached at the screen's real resolution (background drawing ~4.5× faster), one timer instead of six, each element redraws only when it changes, Metal rendering on macOS. Previously the interface redrew almost the whole window dozens of times per second, slowing down the system and the DAW.
+- **No more audio CPU spikes**: each frame's work is now spread across the following audio blocks. With 64-sample buffers at 96 kHz the worst block drops from ~450–680 µs (almost the whole time available) to ~70–90 µs.
+- Optimised internal maths (about −25 % average CPU), identical sound (same benchmark results).
+- Latency is now 2560 samples at 48 kHz (~53 ms), compensated automatically by the DAW.
 
 **What's new in 1.1.1**
 - Instructions, install scripts and README are now also in English.

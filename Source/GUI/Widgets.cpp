@@ -191,142 +191,181 @@ void ChoiceButtons::resized()
 //==============================================================================
 // VU meter (gain reduction)
 //==============================================================================
-VuMeter::VuMeter (AlphaDVerxProcessor& p) : proc (p) { startTimerHz (40); }
+VuMeter::VuMeter (AlphaDVerxProcessor& p) : proc (p) {}
 
-void VuMeter::timerCallback()
+float VuMeter::Geometry::dbToAngle (float db) const noexcept
 {
-    const float target = juce::jlimit (-24.0f, 0.0f, proc.engine.getReductionDb());
-    const float coef = target < needle ? 0.30f : 0.12f;
-    needle += (target - needle) * coef;
-
-    if (needle < peakHold) { peakHold = needle; holdTicks = 60; }
-    else if (--holdTicks < 0) peakHold += (needle - peakHold) * 0.05f;
-
-    repaint();
+    const float t = std::sqrt (juce::jlimit (0.0f, 1.0f, -db / 24.0f));
+    return aMax - t * (aMax - aMin);
 }
 
-void VuMeter::paint (juce::Graphics& g)
+juce::Point<float> VuMeter::Geometry::at (float r, float a) const noexcept
+{
+    return { pivot.x + r * std::sin (a), pivot.y - r * std::cos (a) };
+}
+
+VuMeter::Geometry VuMeter::geometry() const
+{
+    Geometry geo;
+    geo.face   = getLocalBounds().toFloat().reduced (8.0f);
+    geo.pivot  = { geo.face.getCentreX(), geo.face.getBottom() + geo.face.getHeight() * 0.55f };
+    geo.radius = geo.face.getHeight() * 1.30f;
+    return geo;
+}
+
+void VuMeter::tick()
+{
+    const float target = juce::jlimit (-24.0f, 0.0f, proc.engine.getReductionDb());
+    const float coef = target < needle ? 0.36f : 0.15f;
+    needle += (target - needle) * coef;
+
+    if (needle < peakHold) { peakHold = needle; holdTicks = 45; }
+    else if (--holdTicks < 0) peakHold += (needle - peakHold) * 0.06f;
+
+    // only repaint when the needle has moved by a visible amount
+    Geometry geo;
+    if (std::abs (geo.dbToAngle (needle) - geo.dbToAngle (drawnNeedle)) > 0.002f
+        || std::abs (geo.dbToAngle (peakHold) - geo.dbToAngle (drawnPeak)) > 0.004f)
+        repaint();
+}
+
+void VuMeter::renderFace (juce::Graphics& g)
 {
     using namespace juce;
     auto r = getLocalBounds().toFloat();
+    const auto geo = geometry();
+    const auto& fr = geo.face;
 
-    // bezel
     g.setColour (Colours::black);
     g.fillRoundedRectangle (r, 6.0f);
     ColourGradient bez (Colour (0xff3a463f), r.getX(), r.getY(), Colour (0xff0d120f), r.getX(), r.getBottom(), false);
     g.setGradientFill (bez);
     g.fillRoundedRectangle (r.reduced (2.0f), 5.0f);
 
-    auto face = r.reduced (8.0f);
-    ColourGradient fg (Colour (0xffd9f5d9), face.getCentreX(), face.getBottom() - face.getHeight() * 0.2f,
-                       Colour (0xff86b590), face.getX(), face.getY(), true);
+    ColourGradient fg (Colour (0xffd9f5d9), fr.getCentreX(), fr.getBottom() - fr.getHeight() * 0.2f,
+                       Colour (0xff86b590), fr.getX(), fr.getY(), true);
     g.setGradientFill (fg);
-    g.fillRoundedRectangle (face, 3.0f);
+    g.fillRoundedRectangle (fr, 3.0f);
 
-    g.saveState();
-    g.reduceClipRegion (face.toNearestInt());
+    Graphics::ScopedSaveState ss (g);
+    g.reduceClipRegion (fr.toNearestInt());
 
-    const Point<float> pivot (face.getCentreX(), face.getBottom() + face.getHeight() * 0.55f);
-    const float radius = face.getHeight() * 1.30f;
-    const float aMin = -0.92f, aMax = 0.92f;   // radians from vertical
-    auto dbToAngle = [&] (float db) { const float t = std::sqrt (jlimit (0.0f, 1.0f, -db / 24.0f)); return aMax - t * (aMax - aMin); };
-    auto pt = [&] (float rad, float a) { return Point<float> (pivot.x + rad * std::sin (a), pivot.y - rad * std::cos (a)); };
-
-    // heavy-reduction zone
     {
         Path zone;
-        zone.addCentredArc (pivot.x, pivot.y, radius * 0.93f, radius * 0.93f, 0.0f, dbToAngle (-24.0f), dbToAngle (-10.0f), true);
+        zone.addCentredArc (geo.pivot.x, geo.pivot.y, geo.radius * 0.93f, geo.radius * 0.93f, 0.0f,
+                            geo.dbToAngle (-24.0f), geo.dbToAngle (-10.0f), true);
         g.setColour (colours::phosphorDeep.withAlpha (0.8f));
-        g.strokePath (zone, PathStrokeType (radius * 0.05f));
+        g.strokePath (zone, PathStrokeType (geo.radius * 0.05f));
     }
     {
         Path arc;
-        arc.addCentredArc (pivot.x, pivot.y, radius * 0.88f, radius * 0.88f, 0.0f, aMin, aMax, true);
+        arc.addCentredArc (geo.pivot.x, geo.pivot.y, geo.radius * 0.88f, geo.radius * 0.88f, 0.0f, Geometry::aMin, Geometry::aMax, true);
         g.setColour (Colour (0xff0a1a10));
         g.strokePath (arc, PathStrokeType (1.4f));
     }
 
     const float marks[] = { 0, -1, -2, -3, -4, -6, -8, -10, -15, -20, -24 };
-    g.setFont (fonts::mono (jmax (8.0f, face.getHeight() * 0.10f)));
+    g.setFont (fonts::mono (jmax (8.0f, fr.getHeight() * 0.10f)));
     for (float m : marks)
     {
-        const float a = dbToAngle (m);
+        const float a = geo.dbToAngle (m);
         const bool major = (m == 0 || m == -2 || m == -4 || m == -6 || m == -10 || m == -15 || m == -24);
         g.setColour (Colour (0xff0a1a10));
-        g.drawLine (Line<float> (pt (radius * 0.88f, a), pt (radius * (major ? 0.98f : 0.94f), a)), major ? 1.6f : 1.0f);
+        g.drawLine (Line<float> (geo.at (geo.radius * 0.88f, a), geo.at (geo.radius * (major ? 0.98f : 0.94f), a)), major ? 1.6f : 1.0f);
         if (major)
-            g.drawText (String ((int) -m), Rectangle<float> (26.0f, 12.0f).withCentre (pt (radius * 1.065f, a)), Justification::centred);
+            g.drawText (String ((int) -m), Rectangle<float> (26.0f, 12.0f).withCentre (geo.at (geo.radius * 1.065f, a)), Justification::centred);
     }
 
     g.setColour (Colour (0xff0a1a10).withAlpha (0.85f));
-    g.setFont (fonts::stencil (jmax (8.0f, face.getHeight() * 0.11f)));
-    g.drawText ("REDUCTION  dB", face.withTrimmedTop (face.getHeight() * 0.52f).withHeight (face.getHeight() * 0.16f), Justification::centred);
-    g.setFont (fonts::mono (jmax (7.0f, face.getHeight() * 0.08f)));
-    g.drawText ("ALPHA D-VERX", face.withTrimmedTop (face.getHeight() * 0.67f).withHeight (face.getHeight() * 0.12f), Justification::centred);
+    g.setFont (fonts::stencil (jmax (8.0f, fr.getHeight() * 0.11f)));
+    g.drawText ("REDUCTION  dB", fr.withTrimmedTop (fr.getHeight() * 0.52f).withHeight (fr.getHeight() * 0.16f), Justification::centred);
+    g.setFont (fonts::mono (jmax (7.0f, fr.getHeight() * 0.08f)));
+    g.drawText ("ALPHA D-VERX", fr.withTrimmedTop (fr.getHeight() * 0.67f).withHeight (fr.getHeight() * 0.12f), Justification::centred);
+}
 
-    // peak-hold tick
-    g.setColour (colours::phosphorDeep.withAlpha (0.7f));
-    g.drawLine (Line<float> (pt (radius * 0.80f, dbToAngle (peakHold)), pt (radius * 0.90f, dbToAngle (peakHold))), 2.0f);
+void VuMeter::renderGlass (juce::Graphics& g)
+{
+    using namespace juce;
+    const auto fr = geometry().face;
+    ColourGradient gl (Colours::white.withAlpha (0.20f), fr.getX(), fr.getY(),
+                       Colours::white.withAlpha (0.0f), fr.getX(), fr.getCentreY(), false);
+    g.setGradientFill (gl);
+    g.fillRect (fr.withHeight (fr.getHeight() * 0.45f));
 
-    // needle
-    const float a = dbToAngle (needle);
-    g.setColour (Colours::black.withAlpha (0.25f));
-    g.drawLine (Line<float> (pt (radius * 0.15f, a).translated (2.0f, 2.0f), pt (radius * 0.97f, a).translated (2.0f, 2.0f)), 1.8f);
-    g.setColour (Colour (0xff050505));
-    g.drawLine (Line<float> (pt (radius * 0.15f, a), pt (radius * 0.97f, a)), 1.6f);
-
-    // glass
-    ColourGradient glass (Colours::white.withAlpha (0.20f), face.getX(), face.getY(),
-                          Colours::white.withAlpha (0.0f), face.getX(), face.getCentreY(), false);
-    g.setGradientFill (glass);
-    g.fillRect (face.withHeight (face.getHeight() * 0.45f));
-    g.restoreState();
-
-    // pivot cover
-    auto cover = Rectangle<float> (face.getWidth() * 0.34f, face.getHeight() * 0.18f)
-                     .withCentre ({ face.getCentreX(), face.getBottom() - face.getHeight() * 0.06f });
+    auto cover = Rectangle<float> (fr.getWidth() * 0.34f, fr.getHeight() * 0.18f)
+                     .withCentre ({ fr.getCentreX(), fr.getBottom() - fr.getHeight() * 0.06f });
     g.setColour (Colour (0xff141a16));
     g.fillRoundedRectangle (cover, 3.0f);
     g.setColour (colours::panelEdge);
     g.drawRoundedRectangle (cover, 3.0f, 1.0f);
 }
 
+void VuMeter::paint (juce::Graphics& g)
+{
+    using namespace juce;
+    face.draw (g, getLocalBounds(), [this] (Graphics& fg) { renderFace (fg); });
+
+    const auto geo = geometry();
+    {
+        Graphics::ScopedSaveState ss (g);
+        g.reduceClipRegion (geo.face.toNearestInt());
+
+        g.setColour (colours::phosphorDeep.withAlpha (0.7f));
+        const float pa = geo.dbToAngle (peakHold);
+        g.drawLine (Line<float> (geo.at (geo.radius * 0.80f, pa), geo.at (geo.radius * 0.90f, pa)), 2.0f);
+
+        const float a = geo.dbToAngle (needle);
+        g.setColour (Colours::black.withAlpha (0.25f));
+        g.drawLine (Line<float> (geo.at (geo.radius * 0.15f, a).translated (2.0f, 2.0f), geo.at (geo.radius * 0.97f, a).translated (2.0f, 2.0f)), 1.8f);
+        g.setColour (Colour (0xff050505));
+        g.drawLine (Line<float> (geo.at (geo.radius * 0.15f, a), geo.at (geo.radius * 0.97f, a)), 1.6f);
+    }
+
+    glass.draw (g, getLocalBounds(), [this] (Graphics& gg) { renderGlass (gg); });
+    drawnNeedle = needle;
+    drawnPeak   = peakHold;
+}
+
 //==============================================================================
 // LED ladder
 //==============================================================================
-LedLadder::LedLadder (std::atomic<float>& src, juce::String l) : source (src), label (std::move (l)) { startTimerHz (30); }
+LedLadder::LedLadder (std::atomic<float>& src, juce::String l) : source (src), label (std::move (l)) {}
 
-void LedLadder::timerCallback()
+int LedLadder::litSegments (float db) const noexcept
+{
+    int n = 0;
+    for (int i = 0; i < numSegments; ++i)
+        if (db >= -54.0f + 60.0f * (float) i / (float) (numSegments - 1))
+            n = i + 1;
+    return n;
+}
+
+void LedLadder::tick()
 {
     const float v = source.load();
-    level = v > level ? v : juce::jmax (v, level - 1.6f);
-    repaint();
+    level = v > level ? v : juce::jmax (v, level - 2.1f);
+    if (litSegments (level) != drawnLit)
+        repaint();
 }
 
 void LedLadder::paint (juce::Graphics& g)
 {
     using namespace juce;
     auto r = getLocalBounds().toFloat();
-    auto text = label.isNotEmpty() ? r.removeFromBottom (12.0f) : juce::Rectangle<float>();
+    auto text = label.isNotEmpty() ? r.removeFromBottom (12.0f) : Rectangle<float>();
 
     g.setColour (Colours::black);
     g.fillRoundedRectangle (r, 3.0f);
 
-    constexpr int segs = 18;
-    const float h = (r.getHeight() - 6.0f) / (float) segs;
-    for (int i = 0; i < segs; ++i)
+    const int lit = litSegments (level);
+    const float h = (r.getHeight() - 6.0f) / (float) numSegments;
+    for (int i = 0; i < numSegments; ++i)
     {
-        const float db = -54.0f + 60.0f * (float) i / (float) (segs - 1);    // -54 .. +6
-        const bool lit = level >= db;
-        Colour c = db > 0.0f ? colours::warn : (db > -12.0f ? colours::reverbTrace : colours::phosphor);
-        auto s = Rectangle<float> (r.getX() + 3.0f, r.getBottom() - 3.0f - h * (float) (i + 1), r.getWidth() - 6.0f, h - 1.5f);
-        g.setColour (lit ? c : c.withAlpha (0.08f));
-        g.fillRect (s);
-        if (lit)
-        {
-            g.setColour (c.withAlpha (0.25f));
-            g.fillRect (s.expanded (1.0f, 0.5f));
-        }
+        const float db = -54.0f + 60.0f * (float) i / (float) (numSegments - 1);
+        const bool on = i < lit;
+        const Colour c = db > 0.0f ? colours::warn : (db > -12.0f ? colours::reverbTrace : colours::phosphor);
+        g.setColour (on ? c : c.withAlpha (0.08f));
+        g.fillRect (Rectangle<float> (r.getX() + 3.0f, r.getBottom() - 3.0f - h * (float) (i + 1), r.getWidth() - 6.0f, h - 1.5f));
     }
 
     if (label.isNotEmpty())
@@ -335,6 +374,7 @@ void LedLadder::paint (juce::Graphics& g)
         g.setColour (colours::textDim);
         g.drawText (label, text, Justification::centred);
     }
+    drawnLit = lit;
 }
 
 //==============================================================================
@@ -352,20 +392,20 @@ SpectrumScope::SpectrumScope (AlphaDVerxProcessor& p, juce::AudioProcessorValueT
         bypassValues[(size_t) b]   = state.getRawParameterValue (ids::bandBypass (b));
     }
     smIn.fill (-120.0f); smOut.fill (-120.0f); smRev.fill (-120.0f);
-    setMouseCursor (juce::MouseCursor::NormalCursor);
-    startTimerHz (30);
+    pIn.preallocateSpace (3 * 170);
+    pInFill.preallocateSpace (3 * 175);
+    pOut.preallocateSpace (3 * 170);
+    pRev.preallocateSpace (3 * 170);
 }
-
-SpectrumScope::~SpectrumScope() { stopTimer(); }
 
 float SpectrumScope::freqToX (float f) const
 {
-    return 6.0f + (getWidth() - 12.0f) * std::log10 (juce::jlimit (20.0f, 20000.0f, f) / 20.0f) / 3.0f;
+    return 6.0f + ((float) getWidth() - 12.0f) * std::log10 (juce::jlimit (20.0f, 20000.0f, f) / 20.0f) / 3.0f;
 }
 
 float SpectrumScope::xToFreq (float x) const
 {
-    return 20.0f * std::pow (1000.0f, juce::jlimit (0.0f, 1.0f, (x - 6.0f) / (getWidth() - 12.0f)));
+    return 20.0f * std::pow (1000.0f, juce::jlimit (0.0f, 1.0f, (x - 6.0f) / ((float) getWidth() - 12.0f)));
 }
 
 float SpectrumScope::dbToY (float db) const
@@ -376,9 +416,15 @@ float SpectrumScope::dbToY (float db) const
 
 void SpectrumScope::resized()
 {
+    grid.invalidate();
+    overlay.invalidate();
+    for (int i = 0; i < 160; ++i)
+        xs[(size_t) i] = freqToX (proc.engine.getDisplayFrequency (i));
+}
+
+void SpectrumScope::renderGrid (juce::Graphics& g)
+{
     using namespace juce;
-    grid = Image (Image::ARGB, jmax (1, getWidth()), jmax (1, getHeight()), true);
-    Graphics g (grid);
     auto r = getLocalBounds().toFloat();
 
     g.setColour (Colours::black);
@@ -399,28 +445,66 @@ void SpectrumScope::resized()
     }
     for (float db = -84.0f; db < 0.0f; db += 12.0f)
     {
-        const float y = dbToY (db);
         g.setColour (colours::phosphor.withAlpha (0.08f));
-        g.drawHorizontalLine ((int) y, 4.0f, r.getRight() - 4.0f);
+        g.drawHorizontalLine ((int) dbToY (db), 4.0f, r.getRight() - 4.0f);
     }
+
+    const float bottom = r.getBottom() - 14.0f;
+    g.setFont (fonts::mono (9.0f));
+    auto lg = Rectangle<float> (r.getRight() - 196.0f, bottom - 13.0f, 186.0f, 11.0f);
+    g.setColour (colours::phosphorDim);  g.drawText ("IN",         lg.removeFromLeft (30.0f), Justification::centredRight);
+    g.setColour (colours::reverbTrace);  g.drawText ("REVERB EST", lg.removeFromLeft (80.0f), Justification::centredRight);
+    g.setColour (colours::phosphor);     g.drawText ("OUT",        lg.removeFromLeft (40.0f), Justification::centredRight);
 }
 
-void SpectrumScope::timerCallback()
+void SpectrumScope::renderOverlay (juce::Graphics& g)
 {
+    using namespace juce;
+    const auto r = getLocalBounds().toFloat();
+    g.setColour (Colours::black.withAlpha (0.18f));
+    for (int y = 3; y < getHeight() - 2; y += 3)
+        g.drawHorizontalLine (y, 3.0f, r.getRight() - 3.0f);
+    ColourGradient gl (Colours::white.withAlpha (0.06f), 0.0f, 0.0f, Colours::white.withAlpha (0.0f), 0.0f, r.getHeight() * 0.5f, false);
+    g.setGradientFill (gl);
+    g.fillRoundedRectangle (r.reduced (3.0f).withHeight (r.getHeight() * 0.5f), 4.0f);
+    g.setColour (colours::panelEdge);
+    g.drawRoundedRectangle (r.reduced (1.0f), 5.0f, 1.2f);
+}
+
+void SpectrumScope::tick()
+{
+    float maxDelta = 0.0f;
+    auto smooth = [&maxDelta] (float& s, float v)
+    {
+        const float before = s;
+        s = v > s ? s + (v - s) * 0.6f : s + (v - s) * 0.18f;
+        maxDelta = juce::jmax (maxDelta, std::abs (s - before));
+    };
+
     for (int i = 0; i < 160; ++i)
     {
-        auto smooth = [] (float& s, float v) { s = v > s ? s + (v - s) * 0.6f : s + (v - s) * 0.18f; };
         smooth (smIn[(size_t) i],  proc.engine.displayIn[(size_t) i].load (std::memory_order_relaxed));
         smooth (smOut[(size_t) i], proc.engine.displayOut[(size_t) i].load (std::memory_order_relaxed));
         smooth (smRev[(size_t) i], proc.engine.displayReverb[(size_t) i].load (std::memory_order_relaxed));
     }
-    repaint();
+
+    // parameters that change the picture (band edges, strengths, solo, bypass)
+    juce::uint64 h = 1469598103934665603ull;
+    auto mix = [&h] (float v) { h = (h ^ (juce::uint64) juce::roundToInt (v * 100.0f)) * 1099511628211ull; };
+    for (auto* x : xoverParams)    mix (x->getValue() * 1000.0f);
+    for (auto* v : strengthValues) mix (v->load());
+    for (auto* v : soloValues)     mix (v->load());
+    for (auto* v : bypassValues)   mix (v->load());
+
+    if (maxDelta > 0.15f || h != drawnStateHash)
+        repaint();
 }
 
 void SpectrumScope::paint (juce::Graphics& g)
 {
     using namespace juce;
-    g.drawImageAt (grid, 0, 0);
+    grid.draw (g, getLocalBounds(), [this] (Graphics& gg) { renderGrid (gg); });
+
     const auto r = getLocalBounds().toFloat();
     const float bottom = r.getBottom() - 14.0f;
 
@@ -434,6 +518,7 @@ void SpectrumScope::paint (juce::Graphics& g)
     bool anySolo = false;
     for (auto* s : soloValues) anySolo = anySolo || s->load() > 0.5f;
 
+    g.setFont (fonts::mono (9.5f));
     for (int b = 0; b < 6; ++b)
     {
         const float x0 = edges[(size_t) b], x1 = jmax (x0 + 1.0f, edges[(size_t) b + 1]);
@@ -445,11 +530,11 @@ void SpectrumScope::paint (juce::Graphics& g)
         auto col = Rectangle<float> (x0, 14.0f, x1 - x0, bottom - 14.0f);
         if (! byp && ! muted)
         {
-            const float h = col.getHeight() * strength;
+            const float hh = col.getHeight() * strength;
             g.setColour (colours::phosphor.withAlpha (0.07f));
-            g.fillRect (col.withTop (bottom - h));
+            g.fillRect (col.withTop (bottom - hh));
             g.setColour (colours::phosphor.withAlpha (0.35f));
-            g.drawHorizontalLine ((int) (bottom - h), x0 + 1.0f, x1 - 1.0f);
+            g.drawHorizontalLine ((int) (bottom - hh), x0 + 1.0f, x1 - 1.0f);
         }
         if (muted)
         {
@@ -457,48 +542,40 @@ void SpectrumScope::paint (juce::Graphics& g)
             g.fillRect (col);
         }
 
-        g.setFont (fonts::mono (9.5f));
         g.setColour (byp ? colours::warn.withAlpha (0.8f) : (solo ? colours::reverbTrace : colours::phosphorDim));
         if (x1 - x0 > 22.0f)
             g.drawText ("B" + String (b + 1) + (byp ? " BYP" : ""), Rectangle<float> (x0, 2.0f, x1 - x0, 12.0f), Justification::centred);
     }
 
-    // curves
-    auto buildPath = [&] (const std::array<float, 160>& v, bool closed)
+    // curves (paths are rebuilt in place, no allocation once warmed up)
+    pIn.clear(); pInFill.clear(); pOut.clear(); pRev.clear();
+    for (int i = 0; i < 160; ++i)
     {
-        Path p;
-        for (int i = 0; i < 160; ++i)
+        const float x = xs[(size_t) i];
+        const float yi = dbToY (smIn[(size_t) i]), yo = dbToY (smOut[(size_t) i]), yr = dbToY (smRev[(size_t) i]);
+        if (i == 0)
         {
-            const float x = freqToX (proc.engine.getDisplayFrequency (i));
-            const float y = dbToY (v[(size_t) i]);
-            if (i == 0) { if (closed) { p.startNewSubPath (x, bottom); p.lineTo (x, y); } else p.startNewSubPath (x, y); }
-            else p.lineTo (x, y);
+            pInFill.startNewSubPath (x, bottom); pInFill.lineTo (x, yi);
+            pIn.startNewSubPath (x, yi); pOut.startNewSubPath (x, yo); pRev.startNewSubPath (x, yr);
         }
-        if (closed) { p.lineTo (freqToX (proc.engine.getDisplayFrequency (159)), bottom); p.closeSubPath(); }
-        return p;
-    };
+        else
+        {
+            pInFill.lineTo (x, yi); pIn.lineTo (x, yi); pOut.lineTo (x, yo); pRev.lineTo (x, yr);
+        }
+    }
+    pInFill.lineTo (xs[159], bottom);
+    pInFill.closeSubPath();
 
-    {
-        auto pin = buildPath (smIn, true);
-        g.setColour (colours::phosphorDeep.withAlpha (0.55f));
-        g.fillPath (pin);
-        g.setColour (colours::phosphorDim.withAlpha (0.6f));
-        g.strokePath (buildPath (smIn, false), PathStrokeType (1.0f));
-    }
-    {
-        Path rev = buildPath (smRev, false), dashed;
-        const float dashes[] = { 4.0f, 3.0f };
-        PathStrokeType (1.2f).createDashedStroke (dashed, rev, dashes, 2);
-        g.setColour (colours::reverbTrace.withAlpha (0.75f));
-        g.fillPath (dashed);
-    }
-    {
-        auto pout = buildPath (smOut, false);
-        g.setColour (colours::phosphor.withAlpha (0.18f));
-        g.strokePath (pout, PathStrokeType (5.0f, PathStrokeType::curved, PathStrokeType::rounded));
-        g.setColour (colours::phosphor);
-        g.strokePath (pout, PathStrokeType (1.6f, PathStrokeType::curved, PathStrokeType::rounded));
-    }
+    g.setColour (colours::phosphorDeep.withAlpha (0.55f));
+    g.fillPath (pInFill);
+    g.setColour (colours::phosphorDim.withAlpha (0.6f));
+    g.strokePath (pIn, PathStrokeType (1.0f));
+    g.setColour (colours::reverbTrace.withAlpha (0.6f));
+    g.strokePath (pRev, PathStrokeType (1.0f));
+    g.setColour (colours::phosphor.withAlpha (0.22f));
+    g.strokePath (pOut, PathStrokeType (3.0f));
+    g.setColour (colours::phosphor);
+    g.strokePath (pOut, PathStrokeType (1.4f));
 
     // crossover handles
     for (int i = 0; i < 5; ++i)
@@ -506,8 +583,7 @@ void SpectrumScope::paint (juce::Graphics& g)
         const float x = edges[(size_t) i + 1];
         const bool active = (i == dragging || i == hover);
         g.setColour (colours::phosphor.withAlpha (active ? 0.9f : 0.45f));
-        const float dashes[] = { 3.0f, 3.0f };
-        g.drawDashedLine (Line<float> (x, 14.0f, x, bottom), dashes, 2, active ? 1.5f : 1.0f);
+        g.fillRect (Rectangle<float> (x - (active ? 0.75f : 0.5f), 14.0f, active ? 1.5f : 1.0f, bottom - 14.0f));
 
         Path tri;
         tri.addTriangle (x - 5.0f, 14.0f, x + 5.0f, 14.0f, x, 21.0f);
@@ -527,22 +603,16 @@ void SpectrumScope::paint (juce::Graphics& g)
         }
     }
 
-    // legend
-    g.setFont (fonts::mono (9.0f));
-    auto lg = Rectangle<float> (r.getRight() - 196.0f, bottom - 13.0f, 186.0f, 11.0f);
-    g.setColour (colours::phosphorDim);         g.drawText ("IN",         lg.removeFromLeft (30.0f), Justification::centredRight);
-    g.setColour (colours::reverbTrace);         g.drawText ("REVERB EST", lg.removeFromLeft (80.0f), Justification::centredRight);
-    g.setColour (colours::phosphor);            g.drawText ("OUT",        lg.removeFromLeft (40.0f), Justification::centredRight);
+    overlay.draw (g, getLocalBounds(), [this] (Graphics& gg) { renderOverlay (gg); });
 
-    // scanlines + glass
-    g.setColour (Colours::black.withAlpha (0.18f));
-    for (int y = 3; y < getHeight() - 2; y += 3)
-        g.drawHorizontalLine (y, 3.0f, r.getRight() - 3.0f);
-    ColourGradient glass (Colours::white.withAlpha (0.06f), 0.0f, 0.0f, Colours::white.withAlpha (0.0f), 0.0f, r.getHeight() * 0.5f, false);
-    g.setGradientFill (glass);
-    g.fillRoundedRectangle (r.reduced (3.0f).withHeight (r.getHeight() * 0.5f), 4.0f);
-    g.setColour (colours::panelEdge);
-    g.drawRoundedRectangle (r.reduced (1.0f), 5.0f, 1.2f);
+    // remember what is on screen
+    juce::uint64 h = 1469598103934665603ull;
+    auto mix = [&h] (float v) { h = (h ^ (juce::uint64) juce::roundToInt (v * 100.0f)) * 1099511628211ull; };
+    for (auto* x : xoverParams)    mix (x->getValue() * 1000.0f);
+    for (auto* v : strengthValues) mix (v->load());
+    for (auto* v : soloValues)     mix (v->load());
+    for (auto* v : bypassValues)   mix (v->load());
+    drawnStateHash = h;
 }
 
 int SpectrumScope::hitHandle (float x) const
@@ -584,7 +654,6 @@ void SpectrumScope::mouseDrag (const juce::MouseEvent& e)
     auto* p = xoverParams[(size_t) dragging];
     float f = xToFreq ((float) e.x);
 
-    // keep crossovers ordered
     if (dragging > 0)
     {
         auto* lo = xoverParams[(size_t) dragging - 1];
@@ -605,6 +674,7 @@ void SpectrumScope::mouseUp (const juce::MouseEvent&)
     if (dragging >= 0)
         xoverParams[(size_t) dragging]->endChangeGesture();
     dragging = -1;
+    repaint();
 }
 
 void SpectrumScope::mouseDoubleClick (const juce::MouseEvent& e)
@@ -622,19 +692,27 @@ void SpectrumScope::mouseDoubleClick (const juce::MouseEvent& e)
 //==============================================================================
 // Decay scope
 //==============================================================================
-DecayScope::DecayScope (AlphaDVerxProcessor& p) : proc (p) { startTimerHz (30); }
+DecayScope::DecayScope (AlphaDVerxProcessor& p) : proc (p) {}
 
-void DecayScope::timerCallback()
+void DecayScope::tick()
 {
-    t60 += (juce::jlimit (0.1f, 5.0f, proc.engine.getEstimatedT60()) - t60) * 0.1f;
-    sweep += 1.0f / 30.0f / 2.5f;
-    if (sweep > 1.0f) sweep = 0.0f;
-    repaint();
+    t60 += (juce::jlimit (0.1f, 5.0f, proc.engine.getEstimatedT60()) - t60) * 0.12f;
+    if (std::abs (t60 - drawnT60) > 0.005f)
+    {
+        layer.invalidate();
+        repaint();
+    }
 }
 
 void DecayScope::paint (juce::Graphics& g)
 {
+    layer.draw (g, getLocalBounds(), [this] (juce::Graphics& lg) { render (lg); });
+}
+
+void DecayScope::render (juce::Graphics& g)
+{
     using namespace juce;
+    drawnT60 = t60;
     auto r = getLocalBounds().toFloat();
     g.setColour (Colours::black);
     g.fillRoundedRectangle (r, 6.0f);
@@ -652,7 +730,6 @@ void DecayScope::paint (juce::Graphics& g)
     for (int i = 1; i < 6; ++i)  g.drawVerticalLine ((int) xOf ((float) i * 0.5f), plot.getY(), plot.getBottom());
     for (int i = 1; i < 7; ++i)  g.drawHorizontalLine ((int) yOf (-10.0f * (float) i), plot.getX(), plot.getRight());
 
-    // decay envelope: linear in dB, -60 dB at T60, with a little "grain"
     Path p;
     Random rnd (77);
     for (int i = 0; i <= 120; ++i)
@@ -667,17 +744,14 @@ void DecayScope::paint (juce::Graphics& g)
     g.setColour (colours::phosphor);
     g.strokePath (p, PathStrokeType (1.4f));
 
-    // -60 dB marker
     const float tx = xOf (jmin (t60, maxT));
     const float dashes[] = { 3.0f, 3.0f };
     g.setColour (colours::reverbTrace.withAlpha (0.7f));
     g.drawDashedLine (Line<float> (tx, plot.getY(), tx, plot.getBottom()), dashes, 2, 1.0f);
     g.drawDashedLine (Line<float> (plot.getX(), yOf (-60.0f), plot.getRight(), yOf (-60.0f)), dashes, 2, 1.0f);
 
-    // sweeping beam dot
-    const float st = sweep * maxT;
-    const float sdb = jmax (-70.0f, -60.0f * st / t60);
-    const Point<float> dot (xOf (st), yOf (sdb));
+    // marker dot where the envelope crosses -60 dB
+    const Point<float> dot (tx, yOf (-60.0f));
     g.setColour (colours::phosphor.withAlpha (0.3f));
     g.fillEllipse (Rectangle<float> (10.0f, 10.0f).withCentre (dot));
     g.setColour (Colours::white.withAlpha (0.9f));
@@ -691,8 +765,8 @@ void DecayScope::paint (juce::Graphics& g)
     g.setColour (Colours::black.withAlpha (0.2f));
     for (int y = (int) screen.getY(); y < (int) screen.getBottom(); y += 3)
         g.drawHorizontalLine (y, screen.getX(), screen.getRight());
-    ColourGradient glass (Colours::white.withAlpha (0.10f), screen.getX(), screen.getY(), Colours::white.withAlpha (0.0f), screen.getX(), screen.getCentreY(), false);
-    g.setGradientFill (glass);
+    ColourGradient gl (Colours::white.withAlpha (0.10f), screen.getX(), screen.getY(), Colours::white.withAlpha (0.0f), screen.getX(), screen.getCentreY(), false);
+    g.setGradientFill (gl);
     g.fillRoundedRectangle (screen.withHeight (screen.getHeight() * 0.5f), 10.0f);
 }
 
@@ -782,60 +856,68 @@ void SevenSegment::paint (juce::Graphics& g)
 //==============================================================================
 // Terminal
 //==============================================================================
-Terminal::Terminal (AlphaDVerxProcessor& p) : proc (p) { startTimerHz (4); timerCallback(); }
+Terminal::Terminal (AlphaDVerxProcessor& p) : proc (p) { refreshLines(); }
 
-void Terminal::timerCallback()
+void Terminal::refreshLines()
 {
     using namespace juce;
+    auto& s = proc.apvts;
+    const bool vocal  = s.getRawParameterValue (ids::mode)->load() > 0.5f;
+    const bool autoD  = s.getRawParameterValue (ids::decayAuto)->load() > 0.5f;
+    const bool byp    = s.getRawParameterValue (ids::bypass)->load() > 0.5f;
+    const bool delta  = s.getRawParameterValue (ids::monitor)->load() > 0.5f;
+    const float t60   = proc.engine.getEstimatedT60();
+    const double sr   = proc.currentSampleRate.load();
+
+    lines.clearQuick();
+    lines.add ("D-VERX spectral engine ONLINE");
+    lines.add (String ("Profile ") + (vocal ? "VOCAL" : "DIALOGUE") + "  Decay " + (autoD ? "AUTO " : "MAN ") + String (t60, 2) + "s");
+    lines.add ("Latency " + String (proc.engine.getLatencySamples()) + " smp @ " + String (sr / 1000.0, 1) + " kHz");
+    lines.add (byp ? "Status: ** BYPASSED **" : (delta ? "Status: monitoring REVERB delta" : "Status: processing voice"));
+    lines.add ("System Version v" + String (JucePlugin_VersionString));
+}
+
+void Terminal::tick()
+{
     cursor = ! cursor;
     if ((ticks++ % 2) == 0)
-    {
-        auto& s = proc.apvts;
-        const bool vocal  = s.getRawParameterValue (ids::mode)->load() > 0.5f;
-        const bool autoD  = s.getRawParameterValue (ids::decayAuto)->load() > 0.5f;
-        const bool byp    = s.getRawParameterValue (ids::bypass)->load() > 0.5f;
-        const bool delta  = s.getRawParameterValue (ids::monitor)->load() > 0.5f;
-        const float t60   = proc.engine.getEstimatedT60();
-        const double sr   = proc.currentSampleRate.load();
-
-        lines.clearQuick();
-        lines.add ("D-VERX spectral engine ONLINE");
-        lines.add (String ("Profile ") + (vocal ? "VOCAL" : "DIALOGUE") + "  Decay " + (autoD ? "AUTO " : "MAN ") + String (t60, 2) + "s");
-        lines.add ("Latency " + String (proc.engine.getLatencySamples()) + " smp @ " + String (sr / 1000.0, 1) + " kHz");
-        lines.add (byp ? "Status: ** BYPASSED **" : (delta ? "Status: monitoring REVERB delta" : "Status: processing voice"));
-        lines.add ("System Version v" + String (JucePlugin_VersionString));
-    }
+        refreshLines();
     repaint();
 }
 
 void Terminal::paint (juce::Graphics& g)
 {
     using namespace juce;
-    auto r = getLocalBounds().toFloat();
-    g.setColour (Colours::black);
-    g.fillRoundedRectangle (r, 4.0f);
-    g.setColour (Colour (0xff021006));
-    g.fillRoundedRectangle (r.reduced (3.0f), 3.0f);
-    g.setColour (colours::panelEdge);
-    g.drawRoundedRectangle (r.reduced (0.5f), 4.0f, 1.0f);
+    const auto r = getLocalBounds().toFloat();
+
+    frame.draw (g, getLocalBounds(), [r] (Graphics& fg)
+    {
+        fg.setColour (Colours::black);
+        fg.fillRoundedRectangle (r, 4.0f);
+        fg.setColour (Colour (0xff021006));
+        fg.fillRoundedRectangle (r.reduced (3.0f), 3.0f);
+        fg.setColour (colours::panelEdge);
+        fg.drawRoundedRectangle (r.reduced (0.5f), 4.0f, 1.0f);
+    });
 
     auto text = r.reduced (9.0f, 6.0f);
     const float lh = jmin (12.5f, text.getHeight() / (float) jmax (1, lines.size()));
     g.setFont (fonts::mono (jmin (11.0f, lh * 0.9f), false));
+    g.setColour (colours::phosphor);
     for (int i = 0; i < lines.size(); ++i)
     {
         auto line = text.removeFromTop (lh);
         String s = lines[i];
         if (i == lines.size() - 1 && cursor) s << " _";
-        g.setColour (colours::phosphor.withAlpha (0.25f));
-        g.drawText (s, line.translated (0.0f, 0.5f).expanded (0.5f, 0.0f), Justification::centredLeft);
-        g.setColour (colours::phosphor);
         g.drawText (s, line, Justification::centredLeft);
     }
 
-    g.setColour (Colours::black.withAlpha (0.25f));
-    for (int y = 3; y < getHeight() - 2; y += 2)
-        g.drawHorizontalLine (y, 3.0f, r.getRight() - 3.0f);
+    scan.draw (g, getLocalBounds(), [this, r] (Graphics& sg)
+    {
+        sg.setColour (Colours::black.withAlpha (0.25f));
+        for (int y = 3; y < getHeight() - 2; y += 2)
+            sg.drawHorizontalLine (y, 3.0f, r.getRight() - 3.0f);
+    });
 }
 
 } // namespace alpha

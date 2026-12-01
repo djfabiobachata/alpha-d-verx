@@ -120,8 +120,19 @@ Voce sintetica con riverbero reale simulato, T60 0.4/0.8/1.5 s, microfono vicino
 Nel test di regressione (pause più lunghe tra le sillabe) la coda passa da −11…−18 dB (1.0) a
 −18…−32 dB (1.1), con la voce invariata.
 
-Latenza: 2048 campioni a 44.1/48 kHz (4096 a 88.2/96 kHz, 8192 a 176.4/192 kHz), riportata all'host
-per la compensazione automatica (PDC).
+Latenza: 2560 campioni a 44.1/48 kHz (5120 a 88.2/96 kHz, 10240 a 176.4/192 kHz), riportata all'host
+per la compensazione automatica (PDC). È una finestra FFT più un "hop": quell'hop in più permette di
+distribuire il lavoro di ogni frame sui blocchi audio successivi, così anche con buffer piccolissimi
+(64 campioni) nessun blocco ha picchi di CPU.
+
+#### Prestazioni (1.1.2)
+
+- **Interfaccia:** sfondo e parti statiche in cache alla risoluzione reale dello schermo (copia 1:1,
+  niente ridimensionamento a ogni frame), un solo timer a 30 Hz invece di sei, ogni elemento viene
+  ridisegnato solo se cambia, rendering Metal su macOS per non ridisegnare l'intera finestra, nessuna
+  animazione quando la finestra è chiusa o nascosta.
+- **Audio:** circa 1,5–3,5 % di un core; il blocco peggiore con buffer da 64 campioni a 96 kHz è sceso
+  da ~450–680 µs (quasi tutto il tempo disponibile) a ~70–90 µs.
 
 > **Nota onesta:** i prodotti commerciali come Clarity Vx DeReverb Pro usano reti neurali addestrate su
 > grandi dataset. Alpha D-VERX usa invece DSP classico (nessun modello AI da scaricare, CPU bassissima,
@@ -299,8 +310,19 @@ Synthetic voice with simulated realistic reverb, T60 0.4/0.8/1.5 s, close/medium
 In the regression test (longer pauses between syllables) the tail goes from −11…−18 dB (1.0) to
 −18…−32 dB (1.1), with the voice unchanged.
 
-Latency: 2048 samples at 44.1/48 kHz (4096 at 88.2/96 kHz, 8192 at 176.4/192 kHz), reported to the host
-for automatic delay compensation (PDC).
+Latency: 2560 samples at 44.1/48 kHz (5120 at 88.2/96 kHz, 10240 at 176.4/192 kHz), reported to the host
+for automatic delay compensation (PDC). It is one FFT window plus one "hop": the extra hop lets the work
+of each frame be spread over the following audio blocks, so even with tiny buffers (64 samples) no block
+gets a CPU spike.
+
+#### Performance (1.1.2)
+
+- **Interface:** background and static parts cached at the screen's real resolution (1:1 copy, no
+  rescaling every frame), one 30 Hz timer instead of six, each element is redrawn only when it changes,
+  Metal rendering on macOS so the whole window is not redrawn, no animation when the window is closed
+  or hidden.
+- **Audio:** about 1.5–3.5 % of one core; the worst block with 64-sample buffers at 96 kHz dropped from
+  ~450–680 µs (almost the whole time available) to ~70–90 µs.
 
 > **Honest note:** commercial products such as Clarity Vx DeReverb Pro use neural networks trained on
 > large datasets. Alpha D-VERX uses classic DSP instead (no AI model to download, very low CPU, zero

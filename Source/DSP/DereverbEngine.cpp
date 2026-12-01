@@ -7,6 +7,8 @@
 #include "DereverbEngine.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 
 namespace alpha
 {
@@ -18,6 +20,20 @@ namespace
 
     inline float lerp (float a, float b, float t) noexcept { return a + (b - a) * t; }
     inline float toDb (float p) noexcept                    { return 10.0f * std::log10 (p + kEps); }
+
+    /** log2 approximation (max error ~0.005, i.e. ~0.015 dB) - far cheaper than std::log2. */
+    inline float fastLog2 (float x) noexcept
+    {
+        std::uint32_t bits;
+        std::memcpy (&bits, &x, sizeof (bits));
+        const float e = (float) (int) ((bits >> 23) & 255u) - 128.0f;
+        bits = (bits & ~(255u << 23)) | (127u << 23);
+        float m;
+        std::memcpy (&m, &bits, sizeof (m));
+        return e + (-0.34484843f * m + 2.02466578f) * m - 0.67487759f;
+    }
+
+    constexpr float kDbPerLog2 = 3.0102999566f;   // 10*log10(2)
 }
 
 EngineTuning& engineTuning() noexcept
@@ -56,6 +72,7 @@ void DereverbEngine::prepare (double sr, int maxChannels)
 
 void DereverbEngine::allocate()
 {
+    mapsValid = false;
     fft = std::make_unique<juce::dsp::FFT> (fftOrder);
 
     // periodic sqrt-Hann: analysis * synthesis = Hann, which sums to 2 at 75 % overlap
@@ -64,7 +81,9 @@ void DereverbEngine::allocate()
         window[(size_t) i] = std::sqrt (0.5f - 0.5f * std::cos (juce::MathConstants<float>::twoPi * (float) i / (float) fftSize));
 
     inFifo.assign  ((size_t) maxCh, std::vector<float> ((size_t) fftSize, 0.0f));
-    outFifo.assign ((size_t) maxCh, std::vector<float> ((size_t) fftSize, 0.0f));
+    outLen = fftSize + hop;
+    outFifo.assign ((size_t) maxCh, std::vector<float> ((size_t) outLen, 0.0f));
+    frameIn.assign ((size_t) maxCh, std::vector<float> ((size_t) fftSize, 0.0f));
     spec.assign    ((size_t) maxCh, std::vector<float> ((size_t) fftSize * 2, 0.0f));
     chanPow.assign ((size_t) maxCh, std::vector<float> ((size_t) numBins, 0.0f));
     linkedPow.assign ((size_t) numBins, 0.0f);
@@ -143,8 +162,13 @@ void DereverbEngine::reset()
 {
     for (auto& v : inFifo)  std::fill (v.begin(), v.end(), 0.0f);
     for (auto& v : outFifo) std::fill (v.begin(), v.end(), 0.0f);
+    for (auto& v : frameIn) std::fill (v.begin(), v.end(), 0.0f);
     fifoPos = 0;
+    readPos = 0;
     hopCounter = 0;
+    stagesTotal = 0;
+    stagesDone = 0;
+    frameChannels = 0;
 
     for (auto& st : states)
     {
@@ -188,39 +212,74 @@ void DereverbEngine::process (float* const* channels, int numChannels, int numSa
     {
         const int n = juce::jmin (numSamples - done, hop - hopCounter);
 
-        for (int ch = 0; ch < numChannels; ++ch)
+        for (int ch = 0; ch < maxCh; ++ch)
         {
-            float* io  = channels[ch] + done;
-            float* in  = inFifo[(size_t) ch].data();
             float* out = outFifo[(size_t) ch].data();
-            int p = fifoPos;
+            int q = readPos;
 
-            for (int i = 0; i < n; ++i)
+            if (ch < numChannels)
             {
-                float x = io[i];
-                if (! std::isfinite (x)) x = 0.0f;
-                in[p]  = x;
-                io[i]  = out[p];
-                out[p] = 0.0f;
-                if (++p == fftSize) p = 0;
+                float* io = channels[ch] + done;
+                float* in = inFifo[(size_t) ch].data();
+                int p = fifoPos;
+
+                for (int i = 0; i < n; ++i)
+                {
+                    float x = io[i];
+                    if (! std::isfinite (x)) x = 0.0f;
+                    in[p]  = x;
+                    io[i]  = out[q];
+                    out[q] = 0.0f;
+                    if (++p == fftSize) p = 0;
+                    if (++q == outLen)  q = 0;
+                }
+            }
+            else
+            {
+                // channel not supplied in this block: keep its output FIFO consumed
+                for (int i = 0; i < n; ++i)
+                {
+                    out[q] = 0.0f;
+                    if (++q == outLen) q = 0;
+                }
             }
         }
 
         fifoPos     = (fifoPos + n) % fftSize;
+        readPos     = (readPos + n) % outLen;
         hopCounter += n;
         done       += n;
+
+        // run the pending frame's stages in proportion to how far through the hop we are,
+        // so that with small host buffers each block only carries a slice of the work
+        const int due = hopCounter >= hop ? stagesTotal : (stagesTotal * hopCounter) / hop;
+        while (stagesDone < due)
+            runStage (stagesDone++);
 
         if (hopCounter >= hop)
         {
             hopCounter = 0;
-            processFrame (numChannels);
+            beginFrame (numChannels);
         }
     }
 }
 
 //==============================================================================
+bool DereverbEngine::binMapsNeedUpdate() const noexcept
+{
+    return ! mapsValid
+        || mapsVocal != params.vocalMode
+        || mapsStrength != params.bandStrength
+        || mapsCrossover != params.crossover;
+}
+
 void DereverbEngine::updateBinMaps() noexcept
 {
+    mapsValid     = true;
+    mapsVocal     = params.vocalMode;
+    mapsStrength  = params.bandStrength;
+    mapsCrossover = params.crossover;
+
     // per-bin strength, interpolated smoothly across crossovers (+-1/6 octave)
     std::array<float, kNumCrossovers> xo = params.crossover;
     for (int i = 1; i < kNumCrossovers; ++i)
@@ -423,11 +482,22 @@ void DereverbEngine::computeGains (AnalysisState& st, const float* power) noexce
         st.smoothPow[(size_t) k]  = aS * st.smoothPow[(size_t) k] + (1.0f - aS) * power[k];
     }
 
-    auto t60ForBin = [&] (int k)
+    const int   lag  = tun.useRecursive ? juce::jmax (0, Ne - 1) : Ne;
+    const float tLag = (float) lag * hopSec;
+
+    // energy-decay factors per octave band (16 pow() per frame instead of 2 per bin),
+    // interpolated per bin below
+    std::array<float, kNumDecayBands> a1Band {}, lagBand {};
+    for (int b = 0; b < kNumDecayBands; ++b)
     {
-        const int   db = binDecayBand[(size_t) k];
-        const float fr = binDecayFrac[(size_t) k];
-        return lerp (t60b[(size_t) db], t60b[(size_t) db + 1], fr);
+        a1Band[(size_t) b]  = std::pow (10.0f, -6.0f * hopSec / t60b[(size_t) b]);   // per hop
+        lagBand[(size_t) b] = std::pow (10.0f, -6.0f * tLag   / t60b[(size_t) b]);   // over the early/late lag
+    }
+
+    auto bandLerp = [&] (const std::array<float, kNumDecayBands>& v, int k)
+    {
+        const int db = binDecayBand[(size_t) k];
+        return lerp (v[(size_t) db], v[(size_t) db + 1], binDecayFrac[(size_t) k]);
     };
 
     auto& histNow = st.hist[(size_t) st.histPos];
@@ -435,7 +505,7 @@ void DereverbEngine::computeGains (AnalysisState& st, const float* power) noexce
     {
         if (tun.useRecursive)
         {
-            const float a1 = std::pow (10.0f, -6.0f * hopSec / t60ForBin (k));    // energy decay per hop
+            const float a1 = bandLerp (a1Band, k);                                  // energy decay per hop
             float r = a1 * ((1.0f - kappa) * st.revRec[(size_t) k] + kappa * st.prevSmooth[(size_t) k]);
             r = juce::jmin (r, st.smoothPow[(size_t) k] * 1.25f);                   // reverb cannot exceed what we hear
             st.revRec[(size_t) k] = r;
@@ -447,9 +517,7 @@ void DereverbEngine::computeGains (AnalysisState& st, const float* power) noexce
         }
     }
 
-    const int lag = tun.useRecursive ? juce::jmax (0, Ne - 1) : Ne;
     const auto& delayed = st.hist[(size_t) ((st.histPos - lag + histDepth) % histDepth)];
-    const float tLag = (float) lag * hopSec;
     st.histPos = (st.histPos + 1) % histDepth;
 
     // ---- gain law constants -----------------------------------------------
@@ -469,7 +537,7 @@ void DereverbEngine::computeGains (AnalysisState& st, const float* power) noexce
     // ---- stage 2: decision-directed Wiener gain + onset protection ---------
     for (int k = 0; k < numBins; ++k)
     {
-        const float decay = std::pow (10.0f, -6.0f * tLag / t60ForBin (k));
+        const float decay = bandLerp (lagBand, k);
         const float lam   = decay * delayed[(size_t) k];
         st.lambda[(size_t) k] = lam;
 
@@ -477,7 +545,7 @@ void DereverbEngine::computeGains (AnalysisState& st, const float* power) noexce
 
         // Berouti-style SRR-dependent over-subtraction: bins whose recent energy is close to the
         // predicted reverb get suppressed harder, bins clearly carrying voice are left alone.
-        const float srrDb = 10.0f * std::log10 ((0.5f * P + 0.5f * st.smoothPow[(size_t) k] + kEps) / (lam + kEps));
+        const float srrDb = kDbPerLog2 * (fastLog2 (0.5f * P + 0.5f * st.smoothPow[(size_t) k] + kEps) - fastLog2 (lam + kEps));
         const float extra = 1.0f + tun.berouti * juce::jlimit (0.0f, 1.0f, (6.0f - srrDb) / 12.0f);
 
         const float beta = binStrength[(size_t) k] * modeOS * tun.overSub * extra;
@@ -579,7 +647,11 @@ void DereverbEngine::computeGains (AnalysisState& st, const float* power) noexce
 
     for (int k = 0; k < numBins; ++k)
     {
-        float g = juce::jmax (kGainFloor, std::pow (juce::jlimit (kGainFloor, 1.0f, G[k]), exponent));
+        const float gc = juce::jlimit (kGainFloor, 1.0f, G[k]);
+        float g = exponent >= 0.999f ? gc
+                : exponent <= 0.001f ? 1.0f
+                : std::exp2 (exponent * fastLog2 (gc));
+        g = juce::jmax (kGainFloor, g);
 
         if (params.bandBypass[(size_t) binBand[(size_t) k]])
             g = 1.0f;
@@ -599,36 +671,67 @@ void DereverbEngine::computeGains (AnalysisState& st, const float* power) noexce
 }
 
 //==============================================================================
-void DereverbEngine::processFrame (int numChannels) noexcept
+void DereverbEngine::beginFrame (int numChannels) noexcept
 {
-    updateBinMaps();
+    frameChannels = numChannels;
+    frameLinked   = params.stereoLink || numChannels == 1;
 
-    // ---- analysis ------------------------------------------------------------
+    // the frame's output belongs one hop later than the input frame end
+    frameOutPos = (readPos + hop) % outLen;
+
     for (int ch = 0; ch < numChannels; ++ch)
     {
-        auto* s  = spec[(size_t) ch].data();
-        auto* in = inFifo[(size_t) ch].data();
-
-        for (int j = 0; j < fftSize; ++j)
-            s[j] = in[(fifoPos + j) % fftSize] * window[(size_t) j];
-        std::fill (s + fftSize, s + 2 * fftSize, 0.0f);
-
-        fft->performRealOnlyForwardTransform (s, true);
-
-        auto* pw = chanPow[(size_t) ch].data();
-        for (int k = 0; k < numBins; ++k)
-            pw[k] = s[2 * k] * s[2 * k] + s[2 * k + 1] * s[2 * k + 1];
+        const auto& in = inFifo[(size_t) ch];
+        auto& dst = frameIn[(size_t) ch];
+        const int first = fftSize - fifoPos;              // oldest sample is at fifoPos
+        std::copy (in.begin() + fifoPos, in.end(), dst.begin());
+        std::copy (in.begin(), in.begin() + fifoPos, dst.begin() + first);
     }
 
-    const bool linked = params.stereoLink || numChannels == 1;
+    stagesTotal = numChannels                            // forward FFTs
+                + (frameLinked ? 1 : numChannels)        // gain computation
+                + numChannels;                           // inverse FFTs + overlap-add
+    stagesDone = 0;
+}
 
-    if (linked)
+void DereverbEngine::runStage (int stage) noexcept
+{
+    const int nCh = frameChannels;
+    const int nGain = frameLinked ? 1 : nCh;
+
+    if (stage < nCh)                 analyseChannel (stage);
+    else if (stage < nCh + nGain)    gainStage (stage - nCh);
+    else                             synthesiseChannel (stage - nCh - nGain);
+}
+
+void DereverbEngine::analyseChannel (int ch) noexcept
+{
+    auto* s = spec[(size_t) ch].data();
+    const auto* in = frameIn[(size_t) ch].data();
+
+    for (int j = 0; j < fftSize; ++j)
+        s[j] = in[j] * window[(size_t) j];
+    std::fill (s + fftSize, s + 2 * fftSize, 0.0f);
+
+    fft->performRealOnlyForwardTransform (s, true);
+
+    auto* pw = chanPow[(size_t) ch].data();
+    for (int k = 0; k < numBins; ++k)
+        pw[k] = s[2 * k] * s[2 * k] + s[2 * k + 1] * s[2 * k + 1];
+}
+
+void DereverbEngine::gainStage (int index) noexcept
+{
+    if (index == 0 && binMapsNeedUpdate())
+        updateBinMaps();
+
+    if (frameLinked)
     {
-        const float scale = 1.0f / (float) numChannels;
+        const float scale = 1.0f / (float) frameChannels;
         for (int k = 0; k < numBins; ++k)
         {
             float sum = 0.0f;
-            for (int ch = 0; ch < numChannels; ++ch)
+            for (int ch = 0; ch < frameChannels; ++ch)
                 sum += chanPow[(size_t) ch][(size_t) k];
             linkedPow[(size_t) k] = sum * scale;
         }
@@ -636,61 +739,64 @@ void DereverbEngine::processFrame (int numChannels) noexcept
     }
     else
     {
-        for (int ch = 0; ch < numChannels; ++ch)
-            computeGains (states[(size_t) ch], chanPow[(size_t) ch].data());
+        computeGains (states[(size_t) index], chanPow[(size_t) index].data());
     }
+}
 
-    // ---- synthesis -------------------------------------------------------------
+void DereverbEngine::synthesiseChannel (int ch) noexcept
+{
     bool anySolo = false;
-    for (auto s : params.bandSolo) anySolo = anySolo || s;
+    for (auto so : params.bandSolo) anySolo = anySolo || so;
 
     const bool monitorDelta = params.monitor == 1;
-    std::fill (outPowAcc.begin(), outPowAcc.end(), 0.0f);
+    if (ch == 0)
+        std::fill (outPowAcc.begin(), outPowAcc.end(), 0.0f);
 
-    for (int ch = 0; ch < numChannels; ++ch)
+    const auto& st = states[frameLinked ? 0 : (size_t) ch];
+    auto* s = spec[(size_t) ch].data();
+
+    for (int k = 0; k < numBins; ++k)
     {
-        const auto& st = states[linked ? 0 : (size_t) ch];
-        auto* s = spec[(size_t) ch].data();
+        const int band = binBand[(size_t) k];
+        float g;
 
-        for (int k = 0; k < numBins; ++k)
+        if (params.bandBypass[(size_t) band])
+            g = monitorDelta ? 0.0f : 1.0f;
+        else if (monitorDelta || params.bandDelta[(size_t) band])
+            g = 1.0f - st.gainCore[(size_t) k];
+        else
+            g = st.gainOut[(size_t) k];
+
+        if (anySolo && ! params.bandSolo[(size_t) band])
+            g = 0.0f;
+
+        s[2 * k]     *= g;
+        s[2 * k + 1] *= g;
+        outPowAcc[(size_t) k] += s[2 * k] * s[2 * k] + s[2 * k + 1] * s[2 * k + 1];
+    }
+
+    // zero the mirrored half before inverse (JUCE rebuilds it from the first half)
+    std::fill (s + 2 * numBins, s + 2 * fftSize, 0.0f);
+    fft->performRealOnlyInverseTransform (s);
+
+    auto* out = outFifo[(size_t) ch].data();
+    constexpr float olaScale = 0.5f;   // sum of Hann at 75 % overlap = 2
+    const int first = juce::jmin (fftSize, outLen - frameOutPos);
+    for (int j = 0; j < first; ++j)
+        out[frameOutPos + j] += s[j] * window[(size_t) j] * olaScale;
+    for (int j = first; j < fftSize; ++j)
+        out[j - first] += s[j] * window[(size_t) j] * olaScale;
+
+    if (ch == frameChannels - 1)
+    {
+        if (frameChannels > 1)
         {
-            const int band = binBand[(size_t) k];
-            float g;
-
-            if (params.bandBypass[(size_t) band])
-                g = monitorDelta ? 0.0f : 1.0f;
-            else if (monitorDelta || params.bandDelta[(size_t) band])
-                g = 1.0f - st.gainCore[(size_t) k];
-            else
-                g = st.gainOut[(size_t) k];
-
-            if (anySolo && ! params.bandSolo[(size_t) band])
-                g = 0.0f;
-
-            s[2 * k]     *= g;
-            s[2 * k + 1] *= g;
-            outPowAcc[(size_t) k] += s[2 * k] * s[2 * k] + s[2 * k + 1] * s[2 * k + 1];
+            const float scale = 1.0f / (float) frameChannels;
+            for (auto& v : outPowAcc) v *= scale;
         }
-
-        // zero the mirrored half before inverse (JUCE rebuilds it from the first half)
-        std::fill (s + 2 * numBins, s + 2 * fftSize, 0.0f);
-        fft->performRealOnlyInverseTransform (s);
-
-        auto* out = outFifo[(size_t) ch].data();
-        constexpr float olaScale = 0.5f;   // sum of Hann at 75 % overlap = 2
-        for (int j = 0; j < fftSize; ++j)
-            out[(fifoPos + j) % fftSize] += s[j] * window[(size_t) j] * olaScale;
+        const float* inPow = frameLinked ? linkedPow.data() : chanPow[0].data();
+        updateMeters (inPow, outPowAcc.data(), states[0].lambda.data());
     }
-
-    // ---- meters ----------------------------------------------------------------
-    if (numChannels > 1)
-    {
-        const float scale = 1.0f / (float) numChannels;
-        for (auto& v : outPowAcc) v *= scale;
-    }
-
-    const float* inPow = linked ? linkedPow.data() : chanPow[0].data();
-    updateMeters (inPow, outPowAcc.data(), states[0].lambda.data());
 }
 
 void DereverbEngine::updateMeters (const float* inPow, const float* outPow, const float* lambda) noexcept

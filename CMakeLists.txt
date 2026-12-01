@@ -8,7 +8,7 @@ endif()
 # Static MSVC runtime: no Visual C++ redistributable needed on the user's machine
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-project(ALPHA_D_VERX VERSION 1.1.1 LANGUAGES C CXX)
+project(ALPHA_D_VERX VERSION 1.1.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -82,7 +82,10 @@ if(ALPHA_BUILD_PLUGIN)
         JUCE_VST3_CAN_REPLACE_VST2=0
         JUCE_DISPLAY_SPLASH_SCREEN=0
         JUCE_REPORT_APP_USAGE=0
-        JUCE_MODAL_LOOPS_PERMITTED=0)
+        JUCE_MODAL_LOOPS_PERMITTED=0
+        # macOS: render through a Metal layer so separate dirty areas (meters, analyser)
+        # are repainted individually instead of being merged into one big rectangle
+        JUCE_COREGRAPHICS_RENDER_WITH_MULTIPLE_PAINT_CALLS=1)
 
     target_link_libraries(AlphaDVerx
         PRIVATE

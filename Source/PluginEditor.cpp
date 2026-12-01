@@ -110,7 +110,8 @@ AlphaFaceplate::AlphaFaceplate (AlphaDVerxProcessor& p)
 
     setSize (baseWidth, baseHeight);
     refreshPresetBox();
-    startTimerHz (10);
+    setOpaque (true);
+    startTimerHz (30);   // single shared animation clock for every meter / display
 }
 
 AlphaFaceplate::~AlphaFaceplate()
@@ -199,14 +200,16 @@ void AlphaFaceplate::resized()
     bypassButton.setBounds (344, 620, 100, 30);
     terminal.setBounds (590, 598, 392, 68);
 
-    buildChassis();
+    chassisImage = {};   // rebuilt lazily at the right resolution on the next paint
 }
 
 void AlphaFaceplate::buildChassis()
 {
     using namespace juce;
-    constexpr float scale = 2.0f;   // render at 2x so scaling up / Retina stays sharp
-    chassisImage = Image (Image::RGB, (int) (baseWidth * scale), (int) (baseHeight * scale), true);
+    // rendered once at the exact physical resolution (window scale x Retina) so that
+    // painting it is a plain 1:1 copy instead of an expensive resampling every frame
+    const float scale = chassisScale;
+    chassisImage = Image (Image::RGB, jmax (1, roundToInt (baseWidth * scale)), jmax (1, roundToInt (baseHeight * scale)), true);
     Graphics g (chassisImage);
     g.addTransform (AffineTransform::scale (scale));
 
@@ -286,8 +289,13 @@ void AlphaFaceplate::buildChassis()
 
 void AlphaFaceplate::paint (juce::Graphics& g)
 {
-    g.setImageResamplingQuality (juce::Graphics::highResamplingQuality);
-    g.drawImage (chassisImage, getLocalBounds().toFloat());
+    const float phys = juce::jlimit (0.25f, 8.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
+    if (chassisImage.isNull() || std::abs (phys - chassisScale) > 0.001f)
+    {
+        chassisScale = phys;
+        buildChassis();
+    }
+    g.drawImageTransformed (chassisImage, juce::AffineTransform::scale (1.0f / chassisScale));
 }
 
 //==============================================================================
@@ -298,10 +306,33 @@ void AlphaFaceplate::refreshPresetBox()
 
 void AlphaFaceplate::timerCallback()
 {
+   #if ! ALPHA_HEADLESS_RENDER   // (offline screenshot tool renders without a real window)
+    if (! isShowing())
+        return;   // window closed / minimised / hidden by the host: no work at all
+   #endif
+
+    ++tickCount;
+
+    // 30 Hz: meters (each one repaints only if what it shows has changed)
+    vu.tick();
+    inMeter.tick();
+    outMeter.tick();
+    scope.tick();
+    decayScope.tick();
+
+    // 2 Hz: terminal text + cursor blink
+    if (tickCount % 15 == 0)
+        terminal.tick();
+
+    // 10 Hz: text read-outs
+    if (tickCount % 3 != 0)
+        return;
+
     t60Display.setText (juce::String (proc.engine.getEstimatedT60(), 2));
 
     const bool manual = proc.apvts.getRawParameterValue (ids::decayAuto)->load() < 0.5f;
-    decayTime.slider.setEnabled (manual);
+    if (decayTime.slider.isEnabled() != manual)
+        decayTime.slider.setEnabled (manual);
 
     std::array<float, kNumCrossovers> xo {};
     for (int i = 0; i < kNumCrossovers; ++i)

@@ -89,7 +89,9 @@ public:
     void prepare (double sampleRate, int maxChannels);
     void reset();
 
-    int  getLatencySamples() const noexcept { return fftSize; }
+    /** One FFT frame plus one hop: the extra hop lets each frame's work be spread
+        evenly over the following audio blocks instead of landing in a single one. */
+    int  getLatencySamples() const noexcept { return fftSize + hop; }
     int  getFftSize() const noexcept        { return fftSize; }
 
     /** Called from the audio thread before process(). */
@@ -133,10 +135,15 @@ private:
     };
 
     void allocate();
-    void processFrame (int numChannels) noexcept;
+    void beginFrame (int numChannels) noexcept;
+    void runStage (int stage) noexcept;
+    void analyseChannel (int ch) noexcept;
+    void gainStage (int index) noexcept;
+    void synthesiseChannel (int ch) noexcept;
     void computeGains (AnalysisState& st, const float* power) noexcept;
     void updateDecayTracker (AnalysisState& st, const float* power) noexcept;
     void updateBinMaps() noexcept;
+    bool binMapsNeedUpdate() const noexcept;
     void updateMeters (const float* inPow, const float* outPow, const float* lambda) noexcept;
 
     float binFrequency (int k) const noexcept { return (float) k * (float) sampleRate / (float) fftSize; }
@@ -151,8 +158,15 @@ private:
     std::unique_ptr<juce::dsp::FFT> fft;
     std::vector<float> window;                     // sqrt-Hann
 
-    std::vector<std::vector<float>> inFifo, outFifo; // per channel, size fftSize
-    int fifoPos = 0, hopCounter = 0;
+    std::vector<std::vector<float>> inFifo;          // per channel, size fftSize (input history)
+    std::vector<std::vector<float>> outFifo;         // per channel, size fftSize + hop (overlap-add)
+    std::vector<std::vector<float>> frameIn;         // per channel snapshot of the frame being processed
+    int fifoPos = 0, readPos = 0, hopCounter = 0, outLen = 2560;
+
+    // staged frame processing (work spread over the hop following each frame)
+    int frameChannels = 0, frameOutPos = 0;
+    bool frameLinked = true;
+    int stagesTotal = 0, stagesDone = 0;
 
     std::vector<std::vector<float>> spec;          // per channel, 2*fftSize (JUCE real FFT layout)
     std::vector<std::vector<float>> chanPow;       // per channel power
@@ -167,6 +181,12 @@ private:
     std::vector<int>   binDecayBand;               // decay band index (lower)
     std::vector<float> binDecayFrac;               // interpolation fraction
     std::array<float, kNumDecayBands> decayBandCentres {};
+
+    // inputs the per-bin maps were last built from (rebuilt only when these change)
+    bool  mapsValid = false;
+    bool  mapsVocal = false;
+    std::array<float, kNumBands> mapsStrength {};
+    std::array<float, kNumCrossovers> mapsCrossover {};
     std::array<int, kNumDecayBands + 1> decayBandEdges {};
 
     // metering

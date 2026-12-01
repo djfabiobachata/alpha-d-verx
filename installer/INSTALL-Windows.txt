@@ -28,7 +28,7 @@ Standalone
   "Alpha D-VERX.exe" funziona anche senza DAW (ingresso microfono -> uscita).
 
 Latenza
-  Il plug-in dichiara la sua latenza (2048 campioni a 44.1/48 kHz, circa 43 ms):
+  Il plug-in dichiara la sua latenza (2560 campioni a 44.1/48 kHz, circa 53 ms):
   FL Studio, Resolve e tutte le DAW moderne la compensano automaticamente.
 
 ---------------------------------------------------------------
@@ -58,5 +58,5 @@ Standalone
   "Alpha D-VERX.exe" also works without a DAW (microphone input -> output).
 
 Latency
-  The plug-in reports its latency (2048 samples at 44.1/48 kHz, about 43 ms):
+  The plug-in reports its latency (2560 samples at 44.1/48 kHz, about 53 ms):
   FL Studio, Resolve and all modern DAWs compensate for it automatically.
