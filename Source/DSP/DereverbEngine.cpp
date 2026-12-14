@@ -5,6 +5,7 @@
 */
 
 #include "DereverbEngine.h"
+#include "AlphaSafety.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -225,8 +226,7 @@ void DereverbEngine::process (float* const* channels, int numChannels, int numSa
 
                 for (int i = 0; i < n; ++i)
                 {
-                    float x = io[i];
-                    if (! std::isfinite (x)) x = 0.0f;
+                    const float x = alpha_safety::sanitize (io[i]);   // NaN, Inf, absurd values -> 0
                     in[p]  = x;
                     io[i]  = out[q];
                     out[q] = 0.0f;
@@ -262,6 +262,39 @@ void DereverbEngine::process (float* const* channels, int numChannels, int numSa
             beginFrame (numChannels);
         }
     }
+
+    // self-healing: a NaN / Inf in the spectral states (reverb estimate, smoothed power, gains,
+    // decay times) would feed itself forever. Some of it becomes NaN at the output, some of it is
+    // hidden by max()/min() as "maximum suppression": either way the plug-in only recovered when
+    // it was re-inserted. Check both and reset.
+    if (! alpha_safety::isClean (channels, numChannels, numSamples) || ! statesFinite())
+    {
+        for (int ch = 0; ch < numChannels; ++ch)
+            std::fill (channels[ch], channels[ch] + numSamples, 0.0f);
+        reset();
+        ++recoveries;
+    }
+}
+
+bool DereverbEngine::statesFinite() const noexcept
+{
+    auto finite = [] (const std::vector<float>& v)
+    {
+        for (const float x : v)
+            if (! alpha_safety::isFinite (x))
+                return false;
+        return true;
+    };
+    for (const auto& st : states)
+    {
+        if (! finite (st.smoothPow) || ! finite (st.revRec) || ! finite (st.prevWiener) || ! finite (st.prevPow)
+            || ! finite (st.smoothedGain) || ! finite (st.lambda))
+            return false;
+        for (const float t : st.bandT60)
+            if (! alpha_safety::isFinite (t))
+                return false;
+    }
+    return true;
 }
 
 //==============================================================================

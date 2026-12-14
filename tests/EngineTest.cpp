@@ -13,6 +13,8 @@
 #include "../Source/DSP/DereverbEngine.h"
 #include <cmath>
 #include <cstdio>
+#include <functional>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -106,6 +108,50 @@ static double energy (const std::vector<float>& x, size_t a, size_t b)
     return s;
 }
 
+// ---- recovery from NaN / Inf ------------------------------------------------------------
+// 4 s of a 220 Hz sine; at 2 s one bad block (NaN / Inf / huge) and/or a poisoned engine
+// state. Returns the output peak in the last second; -1 if a non-finite value came out.
+static double poisonRun (double fs, int block, bool poisonInput, std::function<void (DereverbEngine&)> poisonState)
+{
+    DereverbEngine e;
+    e.prepare (fs, 2);
+    EngineParams p; p.amount = 0.7f;
+    e.setParams (p);
+    const int total = (int) (fs * 4.0), poisonAt = ((int) (fs * 2.0) / block) * block;
+    std::vector<std::vector<float>> b (2, std::vector<float> ((size_t) total));
+    for (int i = 0; i < total; ++i)
+        b[0][(size_t) i] = b[1][(size_t) i] = 0.3f * (float) std::sin (6.283185307 * 220.0 * i / fs);
+    if (poisonInput)
+        for (auto& c : b)
+        {
+            c[(size_t) poisonAt]     = std::numeric_limits<float>::quiet_NaN();
+            c[(size_t) poisonAt + 1] = std::numeric_limits<float>::infinity();
+            c[(size_t) poisonAt + 2] = -std::numeric_limits<float>::infinity();
+            c[(size_t) poisonAt + 3] = 1.0e30f;
+        }
+    float* ptr[2];
+    double peak = 0.0;
+    bool finite = true;
+    for (int pos = 0; pos < total; pos += block)
+    {
+        const int len = std::min (block, total - pos);
+        if (pos == poisonAt && poisonState) poisonState (e);
+        ptr[0] = b[0].data() + pos; ptr[1] = b[1].data() + pos;
+        e.process (ptr, 2, len);
+        for (int c = 0; c < 2; ++c)
+            for (int i = 0; i < len; ++i)
+            {
+                const float v = ptr[c][i];
+                if (! std::isfinite (v)) finite = false;
+                else if (pos + i >= (int) (fs * 3.0)) peak = std::max (peak, (double) std::abs (v));
+            }
+    }
+    return finite ? peak : -1.0;
+}
+
+static double dbRatio (double a, double b) { return 20.0 * std::log10 (std::max (a, 1.0e-12) / std::max (b, 1.0e-12)); }
+
+
 int main()
 {
     for (double fs : { 44100.0, 48000.0, 96000.0, 192000.0 })
@@ -174,6 +220,25 @@ int main()
             CHECK (est > t60 * 0.4f && est < t60 * 2.0f, "T60 %.1fs: blind estimate %.2f s", t60, est);
         }
     }
+
+    std::printf ("== Recovery from NaN / Inf (the plug-in must not stay silent)\n");
+    {
+        const double fs = 48000.0;
+        for (int block : { 64, 512 })
+        {
+            const double clean = poisonRun (fs, block, false, {});
+            const double bad = poisonRun (fs, block, true, {});
+            CHECK (bad >= 0.0, "output stays finite after a NaN/Inf input block (block %d)", block);
+            CHECK (bad > 0.0 && std::abs (dbRatio (bad, clean)) < 1.0,
+                   "level back to normal after a NaN/Inf input block (block %d: %.4f, clean run %.4f)", block, bad, clean);
+        }
+        const double clean = poisonRun (fs, 256, false, {});
+        const double bad = poisonRun (fs, 256, false, [] (DereverbEngine& e) { e.debugPoisonForTests(); });
+        CHECK (bad >= 0.0, "output stays finite with a NaN in the reverb estimate");
+        CHECK (bad > 0.0 && std::abs (dbRatio (bad, clean)) < 1.0,
+               "level back to normal after a NaN in the reverb estimate (%.4f, clean run %.4f)", bad, clean);
+    }
+
 
     std::printf (failures == 0 ? "\nALL TESTS PASSED\n" : "\n%d TEST(S) FAILED\n", failures);
     return failures == 0 ? 0 : 1;

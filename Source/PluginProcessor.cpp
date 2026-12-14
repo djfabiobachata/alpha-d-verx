@@ -1,4 +1,5 @@
 #include "PluginProcessor.h"
+#include "DSP/AlphaSafety.h"
 #include "PluginEditor.h"
 #include "Presets.h"
 
@@ -133,6 +134,10 @@ void AlphaDVerxProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
     const int numCh = juce::jmin (2, numIn, numOut, buffer.getNumChannels());
     if (numCh <= 0 || n <= 0 || scratch.getNumSamples() == 0)
         return;
+
+    // hosts and other plug-ins can send NaN / Inf / absurd values: clean them before they reach
+    // the engine or the dry (bypass / mix) path
+    alpha_safety::sanitizeInput (buffer.getArrayOfWritePointers(), numCh, n);
 
     updateEngineParams();
 

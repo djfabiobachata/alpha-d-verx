@@ -21,6 +21,7 @@
 */
 
 #pragma once
+#include <limits>
 
 #include <juce_dsp/juce_dsp.h>
 #include <array>
@@ -100,6 +101,16 @@ public:
     /** In-place processing. numChannels <= maxChannels given to prepare(). */
     void process (float* const* channels, int numChannels, int numSamples) noexcept;
 
+    /** How many times the engine had to recover from a NaN / Inf (tests, diagnostics). */
+    int getRecoveries() const noexcept { return recoveries; }
+
+    /** Tests only: a NaN in the reverb estimate, as a numerical accident would leave. */
+    void debugPoisonForTests() noexcept
+    {
+        for (auto& st : states)
+            std::fill (st.revRec.begin(), st.revRec.end(), std::numeric_limits<float>::quiet_NaN());
+    }
+
     //==========================================================================
     // Metering (written by audio thread, read by GUI thread)
     float getEstimatedT60() const noexcept   { return meterT60.load (std::memory_order_relaxed); }
@@ -173,6 +184,8 @@ private:
     std::vector<float> linkedPow, outPowAcc;
 
     std::array<AnalysisState, 2> states;
+    int recoveries = 0;
+    bool statesFinite() const noexcept;
 
     // per-bin maps
     std::vector<int>   binBand;                    // user band index
