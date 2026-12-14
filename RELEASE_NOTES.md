@@ -1,4 +1,4 @@
-## Alpha D-VERX 1.1.2
+## Alpha D-VERX 1.1.3
 
 **[🇮🇹 Italiano](#italiano)** · **[🇬🇧 English](#english)**
 
@@ -19,6 +19,9 @@ xattr -cr ~/Downloads/Alpha-D-VERX-macOS && bash ~/Downloads/Alpha-D-VERX-macOS/
 Oppure: doppio clic su `install-macos.command` → *Fine* → *Impostazioni di Sistema → Privacy e sicurezza* → **Apri comunque**.
 
 **Installazione su Windows.** Doppio clic su `install-windows.bat`. Se compare "Windows ha protetto il PC": *Ulteriori informazioni → Esegui comunque*.
+
+**Novità 1.1.3 — niente più blocchi**
+- **Correzione: il plug-in poteva bloccarsi dopo un po'.** Dopo qualche minuto di utilizzo poteva ammutolirsi (o smettere di lavorare) finché non veniva tolto dalla traccia e rimesso. La causa era un valore non valido (NaN / Inf, per esempio dalla DAW o da un altro plug-in) che restava intrappolato nell'elaborazione. Ora l'ingresso non valido viene ripulito e, se qualcosa va storto all'interno, il plug-in si azzera da solo entro un blocco audio e continua a funzionare.
 
 **Novità 1.1.2 — molto più leggero**
 - **Interfaccia molto più leggera**: sfondo in cache alla risoluzione reale dello schermo (disegno dello sfondo ~4,5 volte più veloce), un solo timer invece di sei, ogni elemento si ridisegna solo se cambia, rendering Metal su macOS. Prima l'interfaccia ridisegnava quasi tutta la finestra decine di volte al secondo, rallentando il sistema e la DAW.
@@ -56,6 +59,9 @@ xattr -cr ~/Downloads/Alpha-D-VERX-macOS && bash ~/Downloads/Alpha-D-VERX-macOS/
 Or: double-click `install-macos.command` → *Done* → *System Settings → Privacy & Security* → **Open Anyway**.
 
 **Installing on Windows.** Double-click `install-windows.bat`. If "Windows protected your PC" appears: *More info → Run anyway*.
+
+**What's new in 1.1.3 — no more lock-ups**
+- **Fixed: the plug-in could stop working after a while.** After some minutes of use it could go silent (or stop processing) until it was removed from the track and inserted again. The cause was an invalid value (NaN / Inf, for example from the host or another plug-in) getting stuck inside the processing. Invalid input is now cleaned, and if anything goes wrong inside, the plug-in resets itself within one audio block and keeps working.
 
 **What's new in 1.1.2 — much lighter**
 - **Much lighter interface**: background cached at the screen's real resolution (background drawing ~4.5× faster), one timer instead of six, each element redraws only when it changes, Metal rendering on macOS. Previously the interface redrew almost the whole window dozens of times per second, slowing down the system and the DAW.
